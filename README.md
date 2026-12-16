@@ -5,6 +5,13 @@ Twitch and TikTok voting. It's a [ViceHook](#credits) plugin (`ChaosVI.asi`) and
 
 Download the latest build from [Releases](https://github.com/Ghostdudes/Chaos-VI/releases).
 
+![Chaos VI's splash screen when Chaos Mode starts](images/splash.jpg)
+
+| | |
+|---|---|
+| ![The Chaos VI menu (Ctrl+.) with an effect running](images/menu.jpg) | ![The effect list (Ctrl+,) with search, sort and filters](images/effect-list.jpg) |
+| ![Everyone Is Huge and Beyblade running together](images/everyone-is-huge.jpg) | ![Small Head Mode on top of a lighthouse](images/small-head-mode.jpg) |
+
 ## Features
 
 - **120 built-in effects** in 9 categories (list below). Each is instant, short or long, and short and long times are set in the menu.
