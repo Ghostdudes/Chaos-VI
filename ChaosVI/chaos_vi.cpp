@@ -2132,7 +2132,10 @@ void morphTick() {
         if (!postJob(morphBackJob, nullptr)) m.busy = false;
     }
 }
-bool morphOk() { return !g_morph.on && !g_morph.busy && !g_morph.original.valid() && exists(self()) && !PED::IS_PED_DEAD_OR_DYING(self(), TRUE); }
+bool peeBodyBusy();
+bool morphOk() {
+    return !g_morph.on && !g_morph.busy && !g_morph.original.valid() && !peeBodyBusy() && exists(self()) && !PED::IS_PED_DEAD_OR_DYING(self(), TRUE);
+}
 void morphStart(bool furry) {
     g_morph.on = true;
     g_morph.furry = furry;
@@ -2151,6 +2154,8 @@ struct WhoLook {
     uint64_t model = 0;
     char name[64] = "";
     std::vector<uint64_t> expect;  // the look's head / body / hair pieces (definitions)
+    std::vector<looks::Piece> before;  // v0.13.5: what you wore before it, put back when it ends
+    bool back = false, wanted = false;  // wanted: the effect still runs (it can end while the look is still going on)
     double nextCheck = 0, winStart = 0;
     int winCount = 0;
 } g_who;
@@ -2171,7 +2176,12 @@ void whoRemember(Ped p, const std::vector<looks::Comp>& before) {
     snprintf(m, sizeof m, "chaos: Who Am I?: the guard watches %d head/body/hair pieces of the look", int(got.size()));
     logLine(m);  // v0.13.0: 0 here means a revert can't be seen
 }
-struct KeroGuard { bool on = false; uint64_t model = 0; std::vector<uint32_t> donor, base; std::vector<std::pair<uint32_t, uint32_t>> self; };
+struct KeroGuard {
+    bool on = false, lookOn = false, paused = false;
+    uint64_t model = 0;
+    std::vector<uint32_t> donor, base, before, chosen, settled, watched;
+    std::vector<std::pair<uint32_t, uint32_t>> self;
+};
 std::string modsDir() {
     char path[MAX_PATH] = "";
     HMODULE mod = nullptr;
@@ -2205,6 +2215,19 @@ KeroGuard keroGuard(int lead) {
         if (eq == std::string::npos) continue;
         const std::string k = l.substr(pre.size(), eq - pre.size()), v = l.substr(eq + 1);
         if (k == "guard") g.on = v == "1";
+        else if (k == "on") g.lookOn = v == "1";
+        else if (k == "paused") g.paused = v == "1";
+        else if (k == "chosen") hexes(v, &g.chosen);
+        else if (k == "settled") hexes(v, &g.settled);
+        else if (k == "before") {  // item:category pairs
+            std::vector<uint32_t> pairs;
+            for (size_t i = 0; i < v.size();) {
+                size_t j = v.find(',', i);
+                if (j == std::string::npos) j = v.size();
+                if (j > i) g.before.push_back(uint32_t(strtoul(v.substr(i, j - i).c_str(), nullptr, 16)));
+                i = j + 1;
+            }
+        }
         else if (k == "donor") hexes(v, &g.donor);
         else if (k == "base") hexes(v, &g.base);
         else if (k == "donor_model") g.model = strtoull(v.c_str(), nullptr, 16);
@@ -2221,8 +2244,47 @@ KeroGuard keroGuard(int lead) {
         }
     }
     fclose(f);
-    if (g.donor.empty()) g.on = false;
+    if (g.donor.empty() || g.paused || g.lookOn) g.on = false;  // paused, or its look is on (then that's what it guards)
+    auto in = [](const std::vector<uint32_t>& v, uint32_t x) { return std::find(v.begin(), v.end(), x) != v.end(); };
+    for (uint32_t d : g.donor)
+        if (!in(g.base, d) && !in(g.before, d) && !in(g.chosen, d) && !in(g.settled, d)) g.watched.push_back(d);
     return g;
+}
+// Worker fiber: the items a hidden ped of `key` wears in its look `index`, the way Kerosene's way back learns a look
+// (hiddenPieces): made 25 m under you, invisible, frozen, without collision, and deleted once its build has landed.
+bool lookItems(uint64_t key, int index, std::vector<uint32_t>* out) {
+    out->clear();
+    Vector3 pos = coords(self());
+    pos.z -= 25.f;
+    loadPedModel(key);
+    Ped h;
+    const bool made = spawnPed(key, pos, 0.f, &h) && h.valid() && exists(h);
+    vh::invoke<void>(kModelNoLongerNeeded, key);
+    if (!made) return false;
+    ENTITY::SET_ENTITY_AS_MISSION_ENTITY(h, TRUE, TRUE);
+    hidePed(h, true);
+    std::vector<looks::Piece> on;
+    for (int i = 0; i < 40 && !looks::worn(h, &on); ++i) WAIT(50);  // built a moment after it's made
+    auto items = [](const std::vector<looks::Piece>& v) {
+        std::vector<uint32_t> r;
+        for (const looks::Piece& x : v) if (x.item) r.push_back(x.item);
+        std::sort(r.begin(), r.end());
+        return r;
+    };
+    const std::vector<uint32_t> was = items(on);
+    const char* why = "";
+    bool ok = !on.empty() && looks::wearFrom(h, key, index, &why);
+    if (ok) {  // the look lands a frame or two later
+        const ULONGLONG until = GetTickCount64() + 750;
+        while (GetTickCount64() < until && looks::worn(h, &on) && items(on) == was) WAIT(0);
+        WAIT(100);
+        ok = looks::worn(h, &on);
+        if (ok) *out = items(on);
+    }
+    for (int i = 0; i < 40 && exists(h) && !vh::invoke<uint64_t>(0x273014C35F437051ull, h); ++i) WAIT(50);  // IS_PED_READY_TO_RENDER
+    WAIT(100);
+    dropEntity(h, true);
+    return ok && !out->empty();
 }
 // Worker fiber. How many pieces were swapped or taken off.
 int dodgeKeroGuard(Ped me, const KeroGuard& g) {
@@ -2265,6 +2327,15 @@ void whoJob(void*) {
     char msg[200];
     const char* why = "you aren't Jason or Lucia right now";
     const KeroGuard kg = lead >= 0 ? keroGuard(lead) : KeroGuard{};
+    if (kg.lookOn) {  // Kerosene's Wear Their Look keeps its own look on this lead and puts it back over any other
+        logLine("chaos: Who Am I?: Kerosene's Wear Their Look is on for this character: left to it");
+        notify("Who Am I? needs Kerosene's Wear Their Look off (Revert)");
+        g_whoBusy = false;
+        return;
+    }
+    std::vector<looks::Piece> own;
+    if (lead >= 0) looks::worn(me, &own);
+    int checked = 0;
     for (int tries = 0; lead >= 0 && tries < 12; ++tries) {
         const char* name = list[rnd() % count];
         const uint64_t key = modelKey(name);
@@ -2273,10 +2344,24 @@ void whoJob(void*) {
         if (n < 0) { why = looks::g_why; break; }  // the routines aren't there: no point trying another model
         if (n == 0) continue;
         const int index = rnd() % n;
+        if (kg.on && !kg.watched.empty() && checked < 8) {
+            ++checked;
+            std::vector<uint32_t> items;
+            if (!lookItems(key, index, &items)) continue;
+            uint32_t hit = 0;
+            for (uint32_t w : kg.watched)
+                if (std::binary_search(items.begin(), items.end(), w)) { hit = w; break; }
+            if (hit) {
+                snprintf(msg, sizeof msg, "chaos: Who Am I?: %s's look %d has %08X, which Kerosene's guard watches for: another", name, index, hit);
+                logLine(msg);
+                continue;
+            }
+        }
         std::vector<looks::Comp> before;
         looks::components(me, &before);
         if (looks::wearFrom(me, key, index, &why)) {
             g_who.on = false;
+            g_who.before = own;
             dodgeKeroGuard(me, kg);
             whoRemember(me, before);
             g_who.ped = me;
@@ -2287,7 +2372,8 @@ void whoJob(void*) {
             g_who.nextCheck = g_now + 3.0;
             g_who.winStart = g_now;
             g_who.winCount = 0;
-            g_who.on = true;
+            g_who.on = g_who.wanted;
+            g_who.back = !g_who.wanted;  // it ended while the look went on: straight back
             snprintf(msg, sizeof msg, "chaos: Who Am I?: %s in %s's look %d of %d (try %d); %d head/body/hair pieces watched", lead ? "Jason" : "Lucia",
                      name, index, n, tries + 1, int(g_who.expect.size()));
             logLine(msg);
@@ -2318,7 +2404,66 @@ void KEROSENE_CALL whoAgainJob(void*) {
     g_who.nextCheck = g_now + 3.0;
 }
 bool suitBusy();
+// Worker fiber: your own look back when Who Am I? ends (v0.13.5): every piece you wore before that isn't on now, by
+// its key; clothes of the look in places you had none taken off; and, if your own head or body still didn't come
+// back, your character's own model look first, then your pieces again.
+void KEROSENE_CALL whoBackJob(void*) {
+    struct Done { ~Done() { g_whoBusy = false; } } done;
+    g_who.back = false;
+    const Ped p = g_who.ped;
+    const std::vector<looks::Piece> before = std::move(g_who.before);
+    g_who.before.clear();
+    if (before.empty() || !exists(p) || self() != p) {
+        logLine("chaos: Who Am I?: over (your character isn't the one you control now: nothing put back)");
+        return;
+    }
+    auto putBack = [&p, &before] {
+        std::vector<looks::Piece> now;
+        looks::worn(p, &now);
+        int n = 0;
+        for (const looks::Piece& x : before) {
+            if (std::any_of(now.begin(), now.end(), [&x](const looks::Piece& y) { return y.item == x.item; })) continue;
+            const char* why = "";
+            if (x.keyed ? looks::wearKey(p, x.lo, x.hi) : looks::wearItem(p, x.item, &why)) ++n;
+            if (!exists(p)) break;
+        }
+        return n;
+    };
+    int back = putBack();
+    std::vector<looks::Piece> now;
+    std::vector<uint32_t> extra;
+    if (looks::worn(p, &now))
+        for (const looks::Piece& x : now)
+            if (looks::clothing(x.cat) && std::none_of(before.begin(), before.end(), [&x](const looks::Piece& y) { return y.cat == x.cat; }) &&
+                std::find(extra.begin(), extra.end(), x.cat) == extra.end())
+                extra.push_back(x.cat);
+    if (!extra.empty()) looks::takeOff(p, extra);
+    int missing = 0;
+    if (looks::worn(p, &now))
+        for (const looks::Piece& x : before)
+            if (looks::bodyOrHair(x.cat) && std::none_of(now.begin(), now.end(), [&x](const looks::Piece& y) { return y.item == x.item; })) ++missing;
+    bool rebuilt = false;
+    if (missing) {
+        const char* why = "";
+        rebuilt = looks::wearFrom(p, vh::invoke<uint64_t>(kGetEntityModel, p), 0, &why);
+        if (rebuilt) back += putBack();
+    }
+    char m[200];
+    snprintf(m, sizeof m, "chaos: Who Am I?: over: %d of your pieces back on, %d of the look's clothing places off%s", back, int(extra.size()),
+             missing ? (rebuilt ? "; your head/body from your own model's look" : "; your head/body didn't all come back") : "");
+    logLine(m);
+}
+void whoStop() {
+    g_who.wanted = false;
+    g_who.on = false;
+    g_who.back = !g_who.before.empty();
+}
 void whoTick() {
+    if (g_who.back && !g_whoBusy) {
+        g_whoBusy = true;
+        if (!postJob(whoBackJob, nullptr)) g_whoBusy = false;
+        return;
+    }
     if (!g_who.on || g_whoBusy || g_now < g_who.nextCheck) return;
     g_who.nextCheck = g_now + 3.0;
     const Ped me = self();
@@ -2464,8 +2609,14 @@ void outfitStart() {
     if (!postJob(outfitJob, nullptr)) g_outfitBusy = false;
 }
 
-bool whoOk() { return !g_whoBusy && !suitBusy() && !g_morph.on && !g_morph.busy && !g_morph.original.valid() && leadOf(self()) >= 0 && !PED::IS_PED_DEAD_OR_DYING(self(), TRUE); }
+// v0.13.5: a Long effect: the look comes off again when it ends (whoBackJob).
+bool isMan(const Ped& p) { return leadOf(p) == 1 || (leadOf(p) != 0 && PED::IS_PED_MALE(p)); }
+bool whoOk() {
+    return !g_whoBusy && !g_who.on && !suitBusy() && !g_morph.on && !g_morph.busy && !g_morph.original.valid() && !peeBodyBusy() &&
+           leadOf(self()) >= 0 && !PED::IS_PED_DEAD_OR_DYING(self(), TRUE);
+}
 void whoStart() {
+    g_who.wanted = true;
     g_whoBusy = true;
     if (!postJob(whoJob, nullptr)) g_whoBusy = false;
 }
@@ -2758,7 +2909,7 @@ const char* const kPeeBlocked[] = {"INPUT_MOVE_LR", "INPUT_MOVE_UD", "INPUT_MOVE
     "INPUT_VEH_CINEMATIC_LR", "INPUT_VEH_ROOF", "INPUT_VEH_DROP_PROJECTILE", "INPUT_VEH_FLY_ATTACK", "INPUT_VEH_FLY_ATTACK2",
     "INPUT_VEH_PASSENGER_ATTACK", "INPUT_VEH_PASSENGER_AIM", "INPUT_VEH_EXIT_SECONDARY"};
 constexpr double kPeeRetryFor = 60.0, kPeeRetryEvery = 2.0;
-struct Pee { bool on = false, playing = false, seen = false, leaving = false; Ped ped; double startAt = 0, playedAt = 0, seenAt = 0, until = 0; int tries = 0, replays = 0; } g_pee;
+struct Pee { bool on = false, playing = false, seen = false, leaving = false, swapping = false; Ped ped; double startAt = 0, playedAt = 0, seenAt = 0, until = 0; int tries = 0, replays = 0; } g_pee;
 void peeBlock() {
     static std::vector<Hash> hashes;
     if (hashes.empty())
@@ -2775,15 +2926,129 @@ void peePlay(const Ped& me) {
     g_pee.playedAt = g_now;
     ++g_pee.tries;
 }
+// The man for Take a Piss (v0.13.5): made where you stand, control moved into him (as morphJob does), and the body you
+// were (Jason, Lucia, a stranger, an animal) hidden 25 m under you until peeBackJob moves you back into it.
+struct PeeBody { bool active = false, busy = false, back = false; Ped held, man; double nextFollow = 0, retryAt = 0; int tries = 0; } g_peeBody;
+bool peeBodyBusy() { return g_peeBody.active || g_peeBody.busy; }
+void KEROSENE_CALL peeSwapJob(void*) {
+    struct Done { ~Done() { g_peeBody.busy = false; } } done;
+    const Ped cur = self();
+    if (!g_pee.on || !exists(cur)) return;
+    uint64_t key = 0;
+    const char* name = "";
+    constexpr int n = int(sizeof kWhoAmIMen / sizeof *kWhoAmIMen);
+    for (int t = 0; t < 12 && !key; ++t) {
+        name = kWhoAmIMen[rnd() % n];
+        const uint64_t k = modelKey(name);
+        if (bool8(vh::invoke<uint64_t>(kIsModelAPed, k))) key = k;
+    }
+    if (!key) return;
+    if (!loadPedModel(key)) morphLog("chaos: Take a Piss: %s didn't report loaded; made anyway", name);
+    const Vehicle veh = PED::GET_VEHICLE_PED_IS_USING(cur, FALSE);
+    const int seat = seatIn(cur, veh);
+    const Vector3 pos = coords(cur);
+    const float h = ENTITY::GET_ENTITY_HEADING(cur);
+    Ped np;
+    const bool made = spawnPed(key, vec(pos.x, pos.y, pos.z + 0.5f), h, &np) && np.valid();
+    vh::invoke<void>(kModelNoLongerNeeded, key);
+    if (!made || !exists(np)) return;
+    ENTITY::SET_ENTITY_AS_MISSION_ENTITY(np, TRUE, TRUE);
+    ENTITY::SET_ENTITY_VISIBLE(np, TRUE);
+    if (!g_pee.on || self() != cur || !takeControlOf(np)) {
+        dropEntity(np, true);
+        return;
+    }
+    PeeBody& b = g_peeBody;
+    b.held = cur;
+    b.man = np;
+    b.back = false;
+    b.tries = 0;
+    b.nextFollow = g_now + 1.0;
+    b.active = true;
+    if (!g_morph.original.valid()) g_hiddenSelf = cur;  // your story character: left out of the ped effects
+    hidePed(cur, true);
+    ENTITY::SET_ENTITY_COORDS_NO_OFFSET(cur, vec(pos.x, pos.y, pos.z - 25.f), TRUE, TRUE, FALSE, -1.0f);  // frees the seat
+    if (seat >= -1 && exists(veh)) {
+        PED::SET_PED_INTO_VEHICLE(np, veh, seat);
+    } else {
+        ENTITY::SET_ENTITY_COORDS_NO_OFFSET(np, pos, FALSE, FALSE, FALSE, -1.0f);
+        ENTITY::SET_ENTITY_HEADING(np, h);
+    }
+    PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(np, TRUE);
+    morphLog("chaos: Take a Piss: you're %s for it", name);
+}
+void KEROSENE_CALL peeBackJob(void*) {
+    PeeBody& b = g_peeBody;
+    struct Done { ~Done() { g_peeBody.busy = false; } } done;
+    const Ped held = b.held, man = b.man, cur = self();
+    auto finished = [&b, held] {
+        if (g_hiddenSelf == held && !g_morph.original.valid()) g_hiddenSelf = Ped{};
+        b = PeeBody{};
+    };
+    // Control went elsewhere already (a body effect's own way back), or the body you were is gone: the man just goes.
+    if (cur != man || !exists(held) || ENTITY::IS_ENTITY_DEAD(held)) {
+        if (exists(man) && man != self()) dropEntity(man, true);
+        if (exists(held) && held != self() && held != g_morph.original && held != g_morph.body) hidePed(held, false);
+        finished();
+        return;
+    }
+    const Vehicle veh = PED::GET_VEHICLE_PED_IS_USING(cur, FALSE);
+    const int seat = seatIn(cur, veh);
+    const Vector3 pos = coords(cur);
+    const float h = ENTITY::GET_ENTITY_HEADING(cur);
+    hidePed(held, false);
+    ENTITY::SET_ENTITY_COORDS_NO_OFFSET(held, pos, FALSE, FALSE, FALSE, -1.0f);
+    ENTITY::SET_ENTITY_HEADING(held, h);
+    if (!takeControlOf(held)) {  // tried again in 3 s, 10 times
+        hidePed(held, true);
+        b.retryAt = g_now + 3.0;
+        if (++b.tries >= 10) {
+            notify("Chaos VI couldn't switch you back: use Kerosene's Restore Original Character");
+            finished();
+        }
+        return;
+    }
+    if (exists(man) && man != self()) dropEntity(man, true);
+    if (seat >= -1 && exists(veh)) PED::SET_PED_INTO_VEHICLE(held, veh, seat);
+    ENTITY::SET_ENTITY_VISIBLE(held, TRUE);
+    logLine("chaos: Take a Piss: back in the body you were");
+    finished();
+}
+// Every frame: the body you were kept 25 m under the man, and the way back once the leak is done.
+void peeBodyTick() {
+    PeeBody& b = g_peeBody;
+    if (!b.active || b.busy) return;
+    const Ped me = self();
+    if (exists(b.held) && me == b.man && g_now >= b.nextFollow) {
+        b.nextFollow = g_now + 1.0;
+        const Vector3 c = coords(me);
+        ENTITY::SET_ENTITY_COORDS_NO_OFFSET(b.held, vec(c.x, c.y, c.z - 25.f), TRUE, TRUE, FALSE, -1.0f);
+        if (ENTITY::IS_ENTITY_VISIBLE(b.held)) hidePed(b.held, true);
+    }
+    if (!b.back && !g_pee.on) b.back = true;
+    if (b.back && g_now >= b.retryAt) {
+        b.busy = true;
+        if (!postJob(peeBackJob, nullptr)) b.busy = false;
+    }
+}
 void peeStart() {
     g_pee = Pee{};
     g_pee.on = true;
     g_pee.ped = self();
     g_pee.until = g_now + kPeeRetryFor;
     g_pee.startAt = g_now;  // peeTick plays it (out of a vehicle first)
+    const Ped me = g_pee.ped;
+    const bool animal = g_morph.original.valid() && !g_morph.furry && me == g_morph.body;  // Animal Planet's body
+    if ((animal || !isMan(me)) && !g_peeBody.busy && !g_peeBody.active && !g_morph.busy && !suitBusy()) {
+        g_peeBody.busy = true;
+        g_pee.swapping = postJob(peeSwapJob, nullptr);
+        if (!g_pee.swapping) g_peeBody.busy = false;
+    }
 }
 void peeEnd(const char* why) {
     g_pee.on = false;
+    g_pee.swapping = false;
+    if (g_peeBody.active) g_peeBody.back = true;  // peeBodyTick takes you back into the body you were
     if (exists(g_pee.ped)) {
         PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(g_pee.ped, FALSE);
         ENTITY::FREEZE_ENTITY_POSITION(g_pee.ped, FALSE);
@@ -2794,7 +3059,18 @@ void peeEnd(const char* why) {
 }
 // Every frame, from the main tick.
 void peeTick() {
+    peeBodyTick();
     if (!g_pee.on) return;
+    if (g_pee.swapping) {  // becoming a man first: held still until it's done
+        peeBlock();
+        if (g_peeBody.busy) return;
+        g_pee.swapping = false;
+        if (g_peeBody.active && self() == g_peeBody.man) g_pee.ped = self();
+        else logLine("chaos: Take a Piss: no man to swap to: you go as you are");
+        g_pee.startAt = g_now + 0.5;
+        g_pee.until = g_now + kPeeRetryFor;
+        return;
+    }
     const Ped me = self();
     if (me != g_pee.ped || !exists(me) || PED::IS_PED_DEAD_OR_DYING(me, TRUE)) return peeEnd("you're not the one it was for any more");
     if (!g_pee.playing) {
@@ -5367,9 +5643,9 @@ const Effect kBuiltIn[] = {
      "In a vehicle you land on its roof.", "Player", L_LONG, G_MORPH, morphOk, [] { morphStart(false); }, nullptr, morphStop},
     {"Suspect Is a Furry", "You put on a fursuit head, and the police want you: +3 stars. Off again when it runs out (the stars "
      "stay).", "Player", L_LONG, G_MORPH, furryOk, furryStart, nullptr, furryStop},
-    {"Who Am I?", "You wear a random stranger's look: a man's as Jason, a woman's as Lucia. You're still you to the game "
-     "(missions, phone, shops). It stays until the game dresses you again, or change in Kerosene's Wardrobe.",
-     "Player", L_INSTANT, G_NONE, whoOk, whoStart, nullptr, nullptr},
+    {"Who Am I?", "You wear a random stranger's look until it runs out: a man's as Jason, a woman's as Lucia. You're still "
+     "you to the game (missions, phone, shops), and your own look comes back at the end.",
+     "Player", L_LONG, G_MORPH, whoOk, whoStart, nullptr, whoStop},
     {"First Person", "The camera goes into first person until it runs out.", "Player", L_SHORT, G_CAMERA,
      fp::ok, [] {}, fp::tick, fp::stop},
 
@@ -5875,7 +6151,7 @@ struct Recent {
     int idx;
     double at;
 };
-std::vector<Recent> g_recent;  // instant effects, shown for a few seconds
+std::vector<Recent> g_recent;  // instant effects, shown for 90 s (v0.13.5; was 5 s), the newest 12
 int g_lastIdx = -1;
 
 bool isMeta(int i) { return strcmp(kEffects[i].category, "Meta") == 0; }
@@ -6863,8 +7139,9 @@ void KEROSENE_CALL onTick(void*, double dt) {
     sizeAfterTick();
     tanksTick();
     if (!g_swapFix.empty()) swapFixTick();
-    g_recent.erase(std::remove_if(g_recent.begin(), g_recent.end(), [](const Recent& r) { return g_now - r.at > 5.0; }),
+    g_recent.erase(std::remove_if(g_recent.begin(), g_recent.end(), [](const Recent& r) { return g_now - r.at > 90.0; }),
                    g_recent.end());
+    if (g_recent.size() > 12) g_recent.erase(g_recent.begin(), g_recent.end() - 12);
     if (g_on && g_noChaos) g_next += dt;  // No Chaos: the timer holds still
     else if (g_on && g_chaosSpeed != 1.f) g_next -= dt * double(g_chaosSpeed - 1.f);  // meta: the timer runs faster or slower
     if (g_on && g_metaOn && g_now >= g_metaNext) {
@@ -7338,7 +7615,7 @@ void drawPicker() {
 
 void KEROSENE_CALL onRunning(void*, char* out, uint32_t cap) { snprintf(out, cap, "%d", int(g_active.size())); }
 
-constexpr const char* kVersion = "0.13.4";
+constexpr const char* kVersion = "0.13.5";
 
 // Everything set up once, on the UI fiber's first frame (the game is running by then).
 void setup() {
