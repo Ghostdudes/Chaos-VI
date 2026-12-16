@@ -1,0 +1,16 @@
+# build output
+build/
+obj/
+*.obj
+*.lib
+*.exp
+*.asi
+*.dll
+*.pdb
+__pycache__/
+*.pyc
+# per-user files the mod writes
+*.ini
+*.log
+spots.txt
+bridge_port.txt
