@@ -36,8 +36,8 @@ SOFTWARE.
 
 ## ViceHook SDK (MIT)
 
-`PackSDK/vicehook` is ViceHook's plugin SDK, included unchanged. Its own notice is
-[`PackSDK/vicehook/NOTICE.md`](PackSDK/vicehook/NOTICE.md): `natives.h` is adapted from the GTA VI NativeDB of
+`sdk/vicehook` is ViceHook's plugin SDK, included unchanged. Its own notice is
+[`sdk/vicehook/NOTICE.md`](sdk/vicehook/NOTICE.md): `natives.h` is adapted from the GTA VI NativeDB of
 ScriptHook VI, licensed CC BY 4.0.
 
 ```
@@ -93,6 +93,37 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
+
+## miniaudio 0.11.26 (public domain or MIT No Attribution)
+
+`audio-lib/miniaudio.h` is miniaudio by David Reid (https://github.com/mackron/miniaudio), unchanged. It plays the
+activation sounds. It's offered as public domain or under MIT No Attribution; Chaos VI uses it under the latter:
+
+```
+ALTERNATIVE 2 - MIT No Attribution
+===============================================================================
+Copyright 2026 David Reid
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## stb_vorbis 1.25 (public domain or MIT)
+
+`audio-lib/stb_vorbis.c` is stb_vorbis by Sean Barrett (https://github.com/nothings/stb), unchanged. It decodes OGG
+sounds. It's offered as public domain (www.unlicense.org) or under the MIT License; Chaos VI uses it as public domain.
 
 ## Menyoo DX12
 

@@ -23,8 +23,12 @@ Download the latest build from [Releases](https://github.com/Ghostdudes/Chaos-VI
   - **Stream view:** an on-screen ballot, and an OBS browser-source overlay.
 - **Your own mix:** a weight for every effect and every category, a searchable effect list to run any effect on demand,
   and Clean Up Chaos for when something gets you stuck.
-- **Effect packs:** add your own effects in **Lua** (plain text, no compiler) or **C++**. Each pack is a folder;
-  examples for both are included.
+- **Effect packs:** add your own effects in **Lua**: plain text, no compiler, safe to share. Each pack is a folder,
+  Chaos VI's own effects included, and an example pack comes with it.
+- **Workshop:** browse, install and update Lua packs other people shared, from the
+  [Chaos VI Workshop](https://github.com/Ghostdudes/Chaos-VI-Workshop), right in the menu.
+- **Activation sounds:** play a sound each time an effect starts. Drop your own in as
+  `mods\ChaosVI\sounds\activate.mp3` (or `.ogg`, `.wav`, `.flac`), and packs can give each effect a sound of its own.
 - **Settings:** the menu, remappable hotkeys, and start on game load.
 
 ## Install
@@ -34,7 +38,8 @@ You need GTA VI running with a **ViceHook** plugin loader (the `mods` folder you
 1. Download the latest zip from [Releases](https://github.com/Ghostdudes/Chaos-VI/releases) and open it.
 2. Copy everything in its `mods` folder into your game's `mods` folder:
    - `ChaosVI.asi`
-   - `ChaosVI\effects\Example Lua\` and `ChaosVI\effects\Example C++\` (example packs, every effect starting switched off)
+   - `ChaosVI\effects\Chaos VI\` (Chaos VI's own effects, as a Lua pack: keep it)
+   - `ChaosVI\effects\Example Lua\` (an example pack, every effect starting switched off)
 3. Start the game and load into story mode.
 
 | Key | What it does |
@@ -81,14 +86,16 @@ sees the username you watch.
 
 ## Making effects
 
-Each pack is a folder in `mods\ChaosVI\effects\<Pack Name>\`. The folder's name is the pack's name.
+Each pack is a folder in `mods\ChaosVI\effects\<Pack Name>\`, with a `pack.json` giving its name, author, description,
+version and link (without one, the folder's name is the pack's name).
 
-| | Lua | C++ |
-|---|---|---|
-| Write it in | a text editor | Visual Studio |
-| What it can do | any game command (all of ViceHook's natives) plus Chaos VI's helpers | everything Lua can, plus the game's memory and its own routines |
-| Safety | sandboxed: no files, programs or internet; a script error only switches that effect off | runs in the game like any mod: only install packs from people you trust |
-| Start from | [`PackSDK/Lua`](PackSDK/Lua) | [`PackSDK`](PackSDK) and [`PackSDK/Example C++`](PackSDK/Example%20C++) |
+Packs are written in Lua: plain text files, no compiler. A Lua effect can use any game command (all of ViceHook's
+natives) plus Chaos VI's helpers, and packs are sandboxed: no files, programs or internet, and a script error only
+switches that effect off, so they're safe to share. Start from [`PackSDK/Lua`](PackSDK/Lua).
+
+Chaos VI's own effects are a Lua pack too, one file per effect, in
+[`ChaosVI/effects/Chaos VI`](ChaosVI/effects/Chaos%20VI). They're the best examples there are. An effect can also
+play its own sound (`sound = "boom.ogg"`, a file in the pack's folder).
 
 A Lua effect is one small file:
 
@@ -108,6 +115,9 @@ chaos.effect{
 
 **Chaos VI Settings > Developer Options > Reload Effects** loads every pack again without restarting the game.
 
+To share a Lua pack, submit it to the [Chaos VI Workshop](https://github.com/Ghostdudes/Chaos-VI-Workshop) with a pull
+request. Once it's in, everyone can install it from **Workshop** in the Chaos VI menu.
+
 ## Building from source
 
 You need Visual Studio 2022 or newer with the **Desktop development with C++** workload.
@@ -116,8 +126,9 @@ You need Visual Studio 2022 or newer with the **Desktop development with C++** w
 ChaosVI\build.bat
 ```
 
-This builds `ChaosVI\build\ChaosVI.asi`. The ViceHook SDK headers (`PackSDK/vicehook`) and Lua 5.4.7 (`lua/`) are in
-the repository, so there's nothing else to fetch. To build the example C++ pack, run `PackSDK\Example C++\build.bat`.
+This builds `ChaosVI\build\ChaosVI.asi`. The ViceHook SDK headers (`sdk/vicehook`), Lua 5.4.7 (`lua/`) and the sound libraries (`audio-lib/`) are in
+the repository, so there's nothing else to fetch. The game also needs `ChaosVI\effects\Chaos VI\` copied to
+`mods\ChaosVI\effects\Chaos VI\`, as in the release.
 
 Effect code calls GTA VI's script natives through ViceHook. A few features, such as body size, head size and vehicle parts,
 call game routines directly. Those are checked against the exact game build they were found on, and switch themselves off on any other.
@@ -135,6 +146,7 @@ call game routines directly. Those are checked against the exact game build they
 - **ViceHook** by Ethan Aldrich (MIT): the plugin loader, overlay and SDK Chaos VI is built on. Its native table comes
   from the GTA VI NativeDB of [ScriptHook VI](https://github.com/modpapi/scripthook-vi) (CC BY 4.0).
 - **[Lua](https://www.lua.org)** 5.4.7 by Lua.org, PUC-Rio (MIT), for Lua effect packs.
+- **[miniaudio](https://github.com/mackron/miniaudio)** by David Reid and **[stb_vorbis](https://github.com/nothings/stb)** by Sean Barrett (both public domain), for the activation sounds.
 - **[TikTokLive](https://github.com/isaackogan/TikTokLive)** by Isaac Kogan, used by the TikTok bridge.
 
 Full licence texts are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

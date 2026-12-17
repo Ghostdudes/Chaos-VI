@@ -5,6 +5,7 @@ lua_State* L = nullptr;
 struct LuaFx { int start = LUA_NOREF, tick = LUA_NOREF, stop = LUA_NOREF, usable = LUA_NOREF; int packN = -1; };
 std::vector<LuaFx> g_fx;
 std::string g_file;  // the file being loaded, for errors
+int g_curFx = -1;    // v0.14.0: the Lua effect running now (for chaos.save / chaos.load)
 ULONGLONG g_callStart = 0;
 size_t g_mem = 0;
 constexpr size_t kMemCap = 128u << 20;
@@ -163,9 +164,15 @@ int nsIndex(lua_State* s) {  // __index of a namespace table: the command, made 
 }
 
 // ---- spawning: made on the worker fiber; the coroutine that asked waits for it ----
-struct SpawnReq { int kind = 0; uint64_t key = 0; Vector3 pos{}; float heading = 0.f; bool done = false; Entity out; std::string why, what; };
+struct SpawnReq { int kind = 0; uint64_t key = 0; Vector3 pos{}; float heading = 0.f; bool done = false; Entity out; std::string why, what;
+                  Entity target; uint32_t weapon = 0; };  // kind 3 (v0.14.4): a weapon for target, not a spawn
 void KEROSENE_CALL spawnJob(void* p) {
     SpawnReq* r = static_cast<SpawnReq*>(p);
+    if (r->kind == 3) {  // chaos.giveWeapon: the game's inventory give (giveWeapon), in their hands with full ammo
+        r->out = exists(r->target) && giveWeapon(r->target, r->weapon) ? r->target : Entity{};
+        r->done = true;
+        return;
+    }
     vh::invoke<void>(kRequestModel, r->key, FALSE);
     for (int waited = 0; waited < 8000 && !bool8(vh::invoke<uint64_t>(kHasModelLoaded, r->key)); waited += 50) {
         WAIT(50);
@@ -217,9 +224,12 @@ void finish(Co& c) {
 // Runs (or goes on running) a coroutine; returns false when it's over.
 bool resume(Co& c, int nargs, const char* where) {
     int nres = 0;
+    const int was = g_curFx;
+    g_curFx = c.fx;
     g_callStart = GetTickCount64();
     const int st = lua_resume(c.th, L, nargs, &nres);
     g_callStart = 0;
+    g_curFx = was;
     if (st == LUA_YIELD) {
         c.req = nullptr;
         c.at = g_now;
@@ -259,7 +269,8 @@ void tick() {
                 g_cos[k] = c;
                 continue;
             }
-            if (c.req->out.valid()) pushEntity(c.th, c.req->out);
+            if (c.req->kind == 3) lua_pushboolean(c.th, c.req->out.valid());  // chaos.giveWeapon
+            else if (c.req->out.valid()) pushEntity(c.th, c.req->out);
             else lua_pushnil(c.th);
             nargs = 1;
             delete c.req;
@@ -297,7 +308,7 @@ int cRun(lua_State* s) {
     luaL_checktype(s, 1, LUA_TFUNCTION);
     lua_pushvalue(s, 1);
     const int ref = luaL_ref(s, LUA_REGISTRYINDEX);
-    startCo(ref, -1, "chaos.run");
+    startCo(ref, g_curFx, "chaos.run");  // v0.14.0: the effect that started it (was -1)
     luaL_unref(s, LUA_REGISTRYINDEX, ref);
     return 0;
 }
@@ -328,6 +339,313 @@ int spawnKind(lua_State* s, int kind) {
     }
     lua_pushlightuserdata(s, r);
     return lua_yield(s, 1);
+}
+// v0.14.4: chaos.giveWeapon(ped, weapon) -> true or false: a weapon (hash or name) given as the game gives one (an
+// inventory item, as your own are), in their hands with full ammo. Waits for the game, like a spawn.
+int cGiveWeapon(lua_State* s) {
+    if (!lua_isyieldable(s)) return luaL_error(s, "giveWeapon only works in start, stop or chaos.run (it waits for the game)");
+    auto* r = new SpawnReq;
+    r->kind = 3;
+    r->target = toEntity(s, 1);
+    r->weapon = lua_type(s, 2) == LUA_TSTRING ? joaat(lua_tostring(s, 2)) : uint32_t(luaL_checkinteger(s, 2));
+    r->what = "a weapon";
+    if (!r->target.valid() || !r->weapon || !postJob(spawnJob, r)) {
+        delete r;
+        lua_pushboolean(s, 0);
+        return 1;
+    }
+    lua_pushlightuserdata(s, r);
+    return lua_yield(s, 1);
+}
+// chaos.weapons() -> {{hash=, name=}, ...}: Kerosene's weapon list (the game's names). Ammo and other items are in it
+// too: WEAPON.IS_WEAPON_VALID(hash) sorts them out.
+int cWeapons(lua_State* s) {
+    lua_createtable(s, int(sizeof kWeaponRows / sizeof *kWeaponRows), 0);
+    int k = 0;
+    for (const WeaponRow& w : kWeaponRows) {
+        lua_createtable(s, 0, 2);
+        lua_pushinteger(s, w.hash);
+        lua_setfield(s, -2, "hash");
+        lua_pushstring(s, w.name);
+        lua_setfield(s, -2, "name");
+        lua_rawseti(s, -2, ++k);
+    }
+    return 1;
+}
+// ---- v0.14.5: the helpers for the rest of Chaos VI's own effects (all moved to Lua). Each is a piece of machinery that
+// needs game memory, Chaos VI's own state or a worker job, so it stays C++; the effects themselves are Lua files.
+// Things that run every frame while they're on (a rain, a size, Locked In...) are kept in a small list and ticked here
+// (runTicks, from onTick); Clean Up Chaos and Stop Chaos switch them all off (runStopAll).
+struct Run { std::string key; void (*tick)(double); void (*stop)(); };
+std::vector<Run> g_runs;
+bool runOn(const char* key, void (*tick)(double), void (*stop)()) {
+    for (const Run& r : g_runs)
+        if (r.key == key) return false;
+    g_runs.push_back({key, tick, stop});
+    return true;
+}
+bool runOff(const char* key) {
+    for (size_t i = 0; i < g_runs.size(); ++i)
+        if (g_runs[i].key == key) {
+            const Run r = g_runs[i];
+            g_runs.erase(g_runs.begin() + long(i));
+            if (r.stop) r.stop();
+            return true;
+        }
+    return false;
+}
+void runTicks(double dt) {
+    for (size_t i = 0; i < g_runs.size(); ++i)
+        if (g_runs[i].tick) g_runs[i].tick(dt);
+}
+void runStopAll() {
+    while (!g_runs.empty()) {
+        const Run r = g_runs.back();
+        g_runs.pop_back();
+        if (r.stop) r.stop();
+    }
+}
+int pushBool(lua_State* s, bool b) { return lua_pushboolean(s, b ? 1 : 0), 1; }
+bool on(lua_State* s, int i) { return lua_isnoneornil(s, i) ? true : lua_toboolean(s, i) != 0; }  // a missing "on" means on
+
+// Rains: chaos.rain("vehicles" | "peds" | "animals") starts one, chaos.stopRain(kind) ends it.
+Rain* rainOf(lua_State* s, int i) {
+    const char* k = luaL_checkstring(s, i);
+    if (_stricmp(k, "vehicles") == 0) return &g_carRain;
+    if (_stricmp(k, "peds") == 0) return &g_pedRain;
+    if (_stricmp(k, "animals") == 0) return &g_animalRain;
+    luaL_error(s, "rain: \"vehicles\", \"peds\" or \"animals\"");
+    return nullptr;
+}
+void rainCarTick(double) { rainTick(g_carRain); }
+void rainPedTick(double) { rainTick(g_pedRain); }
+void rainAnimalTick(double) { rainTick(g_animalRain); }
+void rainCarStop() { rainStop(g_carRain); }
+void rainPedStop() { rainStop(g_pedRain); }
+void rainAnimalStop() { rainStop(g_animalRain); }
+int cRain(lua_State* s) {
+    Rain* r = rainOf(s, 1);
+    const bool car = r == &g_carRain, ped = r == &g_pedRain;
+    const char* key = car ? "rain vehicles" : ped ? "rain peds" : "rain animals";
+    if (!runOn(key, car ? rainCarTick : ped ? rainPedTick : rainAnimalTick, car ? rainCarStop : ped ? rainPedStop : rainAnimalStop))
+        return pushBool(s, false);
+    rainStart(*r);
+    return pushBool(s, true);
+}
+int cStopRain(lua_State* s) {
+    Rain* r = rainOf(s, 1);
+    return pushBool(s, runOff(r == &g_carRain ? "rain vehicles" : r == &g_pedRain ? "rain peds" : "rain animals"));
+}
+
+// Body changes: chaos.changeBody("animal" | "fursuit" | "stranger"), chaos.restoreBody(kind), chaos.canChangeBody(kind).
+// An animal (Animal Planet) and the fursuit swap your body; a stranger (Who Am I?) is a look on Jason or Lucia.
+int bodyKind(lua_State* s, int i) {
+    const char* k = luaL_checkstring(s, i);
+    if (_stricmp(k, "animal") == 0) return 0;
+    if (_stricmp(k, "fursuit") == 0) return 1;
+    if (_stricmp(k, "stranger") == 0) return 2;
+    return luaL_error(s, "body: \"animal\", \"fursuit\" or \"stranger\"");
+}
+int cCanChangeBody(lua_State* s) {
+    const int k = bodyKind(s, 1);
+    return pushBool(s, k == 0 ? morphOk() : k == 1 ? furryOk() : whoOk());
+}
+int cChangeBody(lua_State* s) {
+    const int k = bodyKind(s, 1);
+    if (k == 0) morphStart(false);
+    else if (k == 1) furryStart();
+    else whoStart();
+    return 0;
+}
+int cRestoreBody(lua_State* s) {
+    const int k = bodyKind(s, 1);
+    if (k == 0) morphStop();
+    else if (k == 1) furryStop();
+    else whoStop();
+    return 0;
+}
+
+// Head size: chaos.setHead("big" | "small"), chaos.setHead(nil) puts it back; chaos.canSetHead().
+int cCanSetHead(lua_State* s) { return pushBool(s, bigHeadOk()); }
+int cSetHead(lua_State* s) {
+    if (lua_isnoneornil(s, 1)) return pushBool(s, runOff("head"));
+    const char* k = luaL_checkstring(s, 1);
+    const bool tiny = _stricmp(k, "small") == 0;
+    if (!tiny && _stricmp(k, "big") != 0) return luaL_error(s, "setHead: \"big\", \"small\" or nil");
+    runOff("head");
+    runOn("head", bigHeadTick, bigHeadStop);
+    headStart(tiny ? HEAD_SMALL : HEAD_BIG);
+    return pushBool(s, true);
+}
+
+// Body size (Menyoo's way, as Huge Player): chaos.playerSize(k) for you, chaos.everyoneSize(k) for everyone around you
+// and you; nil puts it back. chaos.canResize().
+int cCanResize(lua_State* s) { return pushBool(s, sizeOk()); }
+int cPlayerSize(lua_State* s) {
+    if (lua_isnoneornil(s, 1)) return pushBool(s, runOff("player size"));
+    runOff("player size");
+    runOn("player size", sizeTick, sizeStop);
+    sizeStart(float(luaL_checknumber(s, 1)));
+    return pushBool(s, true);
+}
+int cEveryoneSize(lua_State* s) {
+    if (lua_isnoneornil(s, 1)) return pushBool(s, runOff("everyone size"));
+    runOff("everyone size");
+    runOn("everyone size", crowdTick, crowdStop);
+    crowdStart(float(luaL_checknumber(s, 1)));
+    return pushBool(s, true);
+}
+
+// Clothes: chaos.randomOutfit(), chaos.canRandomOutfit().
+int cCanRandomOutfit(lua_State* s) { return pushBool(s, outfitOk()); }
+int cRandomOutfit(lua_State*) { outfitStart(); return 0; }
+
+// Take a Piss: chaos.takeAPiss() (you stop, out of a vehicle first, and go; a woman or an animal becomes a man for it),
+// chaos.peeing().
+int cPeeing(lua_State* s) { return pushBool(s, g_pee.on); }
+int cTakeAPiss(lua_State* s) {
+    if (g_pee.on || !exists(self()) || PED::IS_PED_DEAD_OR_DYING(self(), TRUE)) return pushBool(s, false);
+    peeStart();
+    return pushBool(s, true);
+}
+
+// Vehicles: chaos.swapVehicle() (a random one) or chaos.swapVehicle("boomazoom"), chaos.canSwapVehicle(kind);
+// chaos.removeVehicle(), chaos.canRemoveVehicle(); chaos.eject(); chaos.lockIn(on); chaos.detonate(), chaos.detonating().
+bool boomKind(lua_State* s, int i) {
+    if (lua_isnoneornil(s, i)) return false;
+    if (_stricmp(luaL_checkstring(s, i), "boomazoom") == 0) return true;
+    return luaL_error(s, "swapVehicle: nil (random) or \"boomazoom\"") != 0;
+}
+int cCanSwapVehicle(lua_State* s) {
+    if (boomKind(s, 1)) return pushBool(s, boomOk());
+    return pushBool(s, !g_swapBusy && !g_removeBusy && (inVehicle() || onFootSwapOk()));
+}
+int cSwapVehicle(lua_State* s) {
+    if (boomKind(s, 1)) boomStart();
+    else swapStart();
+    return 0;
+}
+int cCanRemoveVehicle(lua_State* s) { return pushBool(s, removeOk()); }
+int cRemoveVehicle(lua_State*) { removeStart(); return 0; }
+int cEject(lua_State* s) {
+    if (!inVehicle()) return pushBool(s, false);
+    ejectStart();
+    return pushBool(s, true);
+}
+int cLockIn(lua_State* s) {
+    if (!on(s, 1)) return pushBool(s, runOff("lock in"));
+    if (!inVehicle()) return pushBool(s, false);
+    runOff("lock in");
+    runOn("lock in", lockTick, lockStop);
+    lockStart();
+    return pushBool(s, true);
+}
+int cDetonating(lua_State* s) { return pushBool(s, g_bomb.on); }
+int cDetonate(lua_State* s) {
+    if (!inVehicle() || g_bomb.on) return pushBool(s, false);
+    bombStart();
+    return pushBool(s, true);
+}
+
+// Parts: chaos.liftTraffic(on), chaos.canLiftTraffic(); chaos.upgradeVehicle(), chaos.upgradeTraffic(on),
+// chaos.canUpgrade().
+int cCanLiftTraffic(lua_State* s) { return pushBool(s, liftOk()); }
+int cLiftTraffic(lua_State* s) {
+    if (!on(s, 1)) return pushBool(s, runOff("lift traffic"));
+    runOff("lift traffic");
+    runOn("lift traffic", liftTick, liftStop);
+    liftStart();
+    return pushBool(s, true);
+}
+int cCanUpgrade(lua_State* s) { return pushBool(s, upgradeOk()); }
+int cUpgradeVehicle(lua_State* s) {
+    if (!inVehicle()) return pushBool(s, false);
+    upgradeMine();
+    return pushBool(s, true);
+}
+int cUpgradeTraffic(lua_State* s) {
+    if (!on(s, 1)) return pushBool(s, runOff("upgrade traffic"));
+    runOff("upgrade traffic");
+    runOn("upgrade traffic", upgradeTrafficTick, upgradeTrafficStop);
+    upgradeTrafficStart();
+    return pushBool(s, true);
+}
+
+// The rest: chaos.invisibleWall(), chaos.canInvisibleWall(); chaos.fakeCrash(), chaos.canFakeCrash();
+// chaos.spawnHostiles("police" | "tanks"), chaos.canSpawnHostiles(); chaos.randomLoadout(), chaos.canRandomLoadout();
+// chaos.launchersForEveryone(), chaos.canGiveLaunchers(); chaos.firstPerson(on), chaos.canFirstPerson();
+// chaos.kickflip(), chaos.canKickflip().
+int cCanInvisibleWall(lua_State* s) { return pushBool(s, !g_wall.busy); }
+int cInvisibleWall(lua_State*) { wallStart(); return 0; }
+int cCanFakeCrash(lua_State* s) { return pushBool(s, !g_crashBusy); }
+int cFakeCrash(lua_State*) { fakeCrash(); return 0; }
+int cCanSpawnHostiles(lua_State* s) { return pushBool(s, hostileOk()); }
+int cSpawnHostiles(lua_State* s) {
+    const char* k = luaL_checkstring(s, 1);
+    const bool tanks = _stricmp(k, "tanks") == 0;
+    if (!tanks && _stricmp(k, "police") != 0) return luaL_error(s, "spawnHostiles: \"police\" or \"tanks\"");
+    hostileStart(tanks);
+    return 0;
+}
+int cCanRandomLoadout(lua_State* s) { return pushBool(s, loadoutOk()); }
+int cRandomLoadout(lua_State*) { loadoutStart(); return 0; }
+int cCanGiveLaunchers(lua_State* s) { return pushBool(s, launchersOk()); }
+int cLaunchersForEveryone(lua_State*) { launchersStart(); return 0; }
+int cCanFirstPerson(lua_State* s) { return pushBool(s, fp::ok()); }
+int cFirstPerson(lua_State* s) {
+    if (!on(s, 1)) return pushBool(s, runOff("first person"));
+    return pushBool(s, runOn("first person", fp::tick, fp::stop));
+}
+int cCanKickflip(lua_State* s) { return pushBool(s, kickOk()); }
+int cKickflip(lua_State*) { kickStart(); return 0; }
+
+// You and people: chaos.throw(entity, velocity) knocks a person (or you) down and throws them, you landing safely;
+// chaos.knockOut() makes you fall over, chaos.knockedOut(); chaos.godMode(on) (no argument: is it on).
+int cThrow(lua_State* s) {
+    const Entity e = toEntity(s, 1);
+    const Vector3 v = toVec(s, 2);
+    if (!exists(e) || !ENTITY::IS_ENTITY_A_PED(e)) return pushBool(s, false);
+    if (e == Entity(self())) throwMe(v);
+    else throwPed(e, v);
+    return pushBool(s, true);
+}
+int cKnockedOut(lua_State* s) { return pushBool(s, g_ko.on); }
+int cKnockOut(lua_State* s) {
+    if (inVehicle() || g_ko.on || !exists(self())) return pushBool(s, false);
+    TASK::CLEAR_PED_TASKS_IMMEDIATELY(self(), FALSE, FALSE);
+    knockOut();
+    return pushBool(s, true);
+}
+int cGodMode(lua_State* s) {
+    if (lua_isnone(s, 1)) return pushBool(s, g_godOn);
+    if (lua_toboolean(s, 1)) {
+        g_godOn = true;
+        ENTITY::SET_ENTITY_INVINCIBLE(self(), TRUE);
+    } else {
+        g_godOn = false;
+        if (g_safeFrom < 0) ENTITY::SET_ENTITY_INVINCIBLE(self(), FALSE);  // mid-air: the safe landing gives it back
+    }
+    return 0;
+}
+
+// Chaos VI's own timer (the Meta effects): chaos.setChaosSpeed(x), chaos.setEffectLength(x), chaos.setComboEffects(n)
+// (n more effects each time), chaos.noChaos(on), chaos.hideUi(on), chaos.reinvoke() (the last three again),
+// chaos.hasHistory(). No Chaos and Re-Invoke start and stop other effects, so they happen on the next frame.
+bool g_noChaosWanted = false, g_reinvokeWanted = false;
+int cSetChaosSpeed(lua_State* s) { g_chaosSpeed = float(luaL_optnumber(s, 1, 1)); return 0; }
+int cSetEffectLength(lua_State* s) { g_lenMul = float(luaL_optnumber(s, 1, 1)); return 0; }
+int cSetComboEffects(lua_State* s) { g_multi = 1 + int(std::max<lua_Integer>(0, luaL_optinteger(s, 1, 0))); return 0; }
+int cNoChaos(lua_State* s) {
+    if (on(s, 1)) g_noChaosWanted = true;
+    else { g_noChaosWanted = false; g_noChaos = false; }
+    return 0;
+}
+int cHideUi(lua_State* s) { g_hideUi = on(s, 1); return 0; }
+int cHasHistory(lua_State* s) { return pushBool(s, !g_history.empty()); }
+int cReinvoke(lua_State*) { g_reinvokeWanted = true; return 0; }
+void metaTick() {  // from onTick, outside any Lua call
+    if (g_noChaosWanted) { g_noChaosWanted = false; noChaosStart(); }
+    if (g_reinvokeWanted) { g_reinvokeWanted = false; reinvokeStart(); }
 }
 int cSpawnVehicle(lua_State* s) { return spawnKind(s, 0); }
 int cSpawnPed(lua_State* s) { return spawnKind(s, 1); }
@@ -371,10 +689,203 @@ int cPush(lua_State* s) {
     push(toEntity(s, 1), float(luaL_optnumber(s, 2, 0)), float(luaL_optnumber(s, 3, 0)), float(luaL_optnumber(s, 4, 0)));
     return 0;
 }
+// ---- v0.14.0: helpers for the built-in effects (and any pack) ----
+// ---- v0.14.2: teleports, the ground, and the effect list ----
+// chaos.teleport(pos, {heading=, name=, mode=}) -> started: you (and the vehicle you're in) to pos, landed safely on
+// the ground there by Chaos VI's landing job (it takes a second or more; chaos.teleporting() is true until it's done).
+// mode "ground" (default): the ground at pos.x, pos.y is found; a pos.z over 1 is where you stood there, tried first and
+// used when the ground found is more than 3 m off it. "hint": pos.z only tried first. "exact": put exactly at pos.
+int cTeleport(lua_State* s) {
+    TpTarget t;
+    const Vector3 at = toVec(s, 1);
+    t.x = at.x; t.y = at.y; t.z = at.z;
+    if (lua_istable(s, 2)) {
+        lua_getfield(s, 2, "heading");
+        if (lua_isnumber(s, -1)) t.heading = float(lua_tonumber(s, -1));
+        lua_pop(s, 1);
+        lua_getfield(s, 2, "name");
+        if (lua_isstring(s, -1)) t.name = lua_tostring(s, -1);
+        lua_pop(s, 1);
+        lua_getfield(s, 2, "mode");
+        const char* mode = lua_isstring(s, -1) ? lua_tostring(s, -1) : "ground";
+        t.mode = _stricmp(mode, "exact") == 0 ? TP_EXACT : _stricmp(mode, "hint") == 0 ? TP_HINT : TP_GROUND;
+        lua_pop(s, 1);
+    }
+    if (!std::isfinite(t.x) || !std::isfinite(t.y) || !std::isfinite(t.z)) return lua_pushboolean(s, 0), 1;
+    return lua_pushboolean(s, tpBegin(t)), 1;
+}
+int cTeleporting(lua_State* s) { return lua_pushboolean(s, g_tpBusy), 1; }
+int cCanTeleport(lua_State* s) { return lua_pushboolean(s, tpOk()), 1; }
+int cGroundZ(lua_State* s) {  // the game's ground height under pos (asked from pos's height), or nil
+    float z = 0.f;
+    if (groundBelow(toVec(s, 1), &z)) lua_pushnumber(s, z);
+    else lua_pushnil(s);
+    return 1;
+}
+int cGroundOffset(lua_State* s) { return lua_pushnumber(s, groundLift(toEntity(s, 1))), 1; }  // origin height over the ground
+// chaos.showAs(name), in start before any wait: the effect list shows that effect's name instead (a fake).
+// chaos.reveal(name): the line this effect shows in the list now shows that effect's name instead.
+int cShowAs(lua_State* s) {
+    const int i = effectIndex(luaL_checkstring(s, 1));
+    if (i >= 0) g_shownAs = i;
+    return lua_pushboolean(s, i >= 0), 1;
+}
+int cReveal(lua_State* s) {
+    const int i = effectIndex(luaL_checkstring(s, 1));
+    int owner = -1;  // the effect calling: its line in the list is the one replaced
+    if (g_curFx >= 0 && g_curFx < int(g_fx.size())) {
+        const int pn = g_fx[size_t(g_curFx)].packN;
+        if (pn >= 0 && pn < int(g_packFx.size())) owner = g_packFx[size_t(pn)].idx;
+    }
+    if (i >= 0) g_reveal.push_back({i, owner});
+    return lua_pushboolean(s, i >= 0), 1;
+}
+// v0.14.1: chaos.probe(from, to, ignore) -> hit, where: a line test against the world (not ignore).
+int cProbe(lua_State* s) {
+    Vector3 at{};
+    const bool hit = probe(toVec(s, 1), toVec(s, 2), toEntity(s, 3), &at);
+    lua_pushboolean(s, hit);
+    if (hit) pushVec(s, at); else lua_pushnil(s);
+    return 2;
+}
+int cMover(lua_State* s) { return pushEntity(s, mover()), 1; }  // your vehicle if you're in one, else you
+int cPedsWide(lua_State* s) {  // further than nearbyPeds: yours, plus the people those around you know of
+    const std::vector<Ped> v = pedsWide(float(luaL_optnumber(s, 1, 100)), size_t(std::max<lua_Integer>(1, luaL_optinteger(s, 2, 60))));
+    return pushList(s, std::vector<Entity>(v.begin(), v.end()));
+}
+int cVehiclesWide(lua_State* s) {
+    const std::vector<Vehicle> v = vehiclesWide(float(luaL_optnumber(s, 1, 100)), size_t(std::max<lua_Integer>(1, luaL_optinteger(s, 2, 60))));
+    return pushList(s, std::vector<Entity>(v.begin(), v.end()));
+}
+int cCanScan(lua_State* s) { return lua_pushboolean(s, g_nearbyOk), 1; }  // the nearby lists work in this game build
+int cSetWeather(lua_State* s) { return weatherSet(luaL_checkstring(s, 1)), 0; }  // e.g. "am_thunder_storm", now and kept
+int cClearWeather(lua_State*) { return weatherRelease(), 0; }                   // back to the game's own
+int cGravity(lua_State* s) { return gravHelper(float(luaL_checknumber(s, 1))), 0; }  // 0-1 a share of normal; 1 normal again
+bool scaleReady() { return looks::check() && !looks::g_faulted && pscale::ok(); }
+int cCanScale(lua_State* s) { return lua_pushboolean(s, scaleReady()), 1; }
+int cSetScale(lua_State* s) {  // the game's own ped scale (as Huge Player), this frame; false if it can't
+    const Entity e = toEntity(s, 1);
+    const float k = float(luaL_checknumber(s, 2));
+    const uint64_t ped = scaleReady() && exists(e) ? looks::guardedResolve(e.a, e.b) : 0;
+    return lua_pushboolean(s, ped && pscale::set(ped, std::max(0.05f, std::min(10.f, k)))), 1;
+}
+int cClearScale(lua_State* s) {
+    const Entity e = toEntity(s, 1);
+    const uint64_t ped = scaleReady() && exists(e) ? looks::guardedResolve(e.a, e.b) : 0;
+    return lua_pushboolean(s, ped && pscale::clear(ped)), 1;
+}
+// chaos.save(key, value) / chaos.load(key): a few values a pack keeps between sessions, in
+// mods\ChaosVI\packdata\<pack>.txt (one key=value a line). Keys: letters, digits, space, _ . -, up to 40; values
+// up to 1000 characters, 200 keys a pack. Saving nil removes the key. Not in a file the pack can name.
+std::map<std::string, std::map<std::string, std::string>> g_store;
+std::string curPack() {
+    if (!g_loadingPack.empty()) return g_loadingPack;
+    if (g_curFx >= 0 && g_curFx < int(g_fx.size())) {
+        const int pn = g_fx[size_t(g_curFx)].packN;
+        if (pn >= 0 && pn < int(g_packFx.size())) return g_packFx[size_t(pn)].pack;
+    }
+    return "";
+}
+std::wstring storeFile(const std::string& pack) {
+    std::string safe;
+    for (char c : pack) safe += strchr("\\/:*?\"<>|", c) || uint8_t(c) < 0x20 ? '_' : c;
+    wchar_t w[MAX_PATH] = L"";
+    MultiByteToWideChar(CP_UTF8, 0, safe.c_str(), -1, w, MAX_PATH - 1);
+    return menu::pluginDir() + L"ChaosVI\\packdata\\" + w + L".txt";
+}
+std::map<std::string, std::string>& storeOf(const std::string& pack) {
+    auto it = g_store.find(pack);
+    if (it != g_store.end()) return it->second;
+    auto& m = g_store[pack];
+    if (FILE* fp = _wfopen(storeFile(pack).c_str(), L"rb")) {
+        char line[1100];
+        while (fgets(line, sizeof line, fp) && m.size() < 200) {
+            std::string l = line;
+            while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
+            const size_t eq = l.find('=');
+            if (eq != std::string::npos && eq > 0) m[l.substr(0, eq)] = l.substr(eq + 1);
+        }
+        fclose(fp);
+    }
+    return m;
+}
+std::string storeKey(lua_State* s) {
+    const std::string k = luaL_checkstring(s, 1);
+    bool ok = !k.empty() && k.size() <= 40;
+    for (char c : k) ok = ok && (isalnum(uint8_t(c)) || c == ' ' || c == '_' || c == '.' || c == '-');
+    if (!ok) luaL_error(s, "a saved value's key is 1-40 letters, digits, spaces, _ . or -");
+    return k;
+}
+int cSave(lua_State* s) {
+    const std::string pack = curPack();
+    if (pack.empty()) return luaL_error(s, "chaos.save only works in an effect or while a pack loads");
+    const std::string k = storeKey(s);
+    auto& m = storeOf(pack);
+    if (lua_isnoneornil(s, 2)) {
+        m.erase(k);
+    } else {
+        std::string v = luaL_tolstring(s, 2, nullptr);
+        lua_pop(s, 1);
+        if (v.size() > 1000) v.resize(1000);
+        for (char& c : v)
+            if (c == '\n' || c == '\r') c = ' ';
+        if (!m.count(k) && m.size() >= 200) return luaL_error(s, "a pack can keep 200 saved values at most");
+        m[k] = v;
+    }
+    CreateDirectoryW((menu::pluginDir() + L"ChaosVI\\packdata").c_str(), nullptr);
+    FILE* fp = _wfopen(storeFile(pack).c_str(), L"wb");
+    if (!fp) return lua_pushboolean(s, 0), 1;
+    for (const auto& kv : m) fprintf(fp, "%s=%s\n", kv.first.c_str(), kv.second.c_str());
+    fclose(fp);
+    return lua_pushboolean(s, 1), 1;
+}
+int cLoad(lua_State* s) {
+    const std::string pack = curPack();
+    if (pack.empty()) return luaL_error(s, "chaos.load only works in an effect or while a pack loads");
+    const std::string k = storeKey(s);
+    const auto& m = storeOf(pack);
+    const auto it = m.find(k);
+    if (it == m.end()) lua_pushnil(s);
+    else lua_pushlstring(s, it->second.data(), it->second.size());
+    return 1;
+}
+
 int cEffect(lua_State* s);
 
 // ---- loading ----
 std::string g_pack;
+std::wstring g_folder;  // v0.14.5: the folder of the pack being loaded (its effects' sounds are in it)
+// An effect's sound (v0.14.5): a file in its pack's folder (a subfolder is fine), .mp3, .ogg, .wav or .flac. Its full
+// path, or empty (and a line in the log) if the name isn't allowed or the file isn't there.
+std::wstring soundPath(const char* name, const char* effect) {
+    if (!name || !*name) return L"";
+    const std::string n = name;
+    const size_t dot = n.find_last_of('.');
+    const std::string ext = dot == std::string::npos ? "" : n.substr(dot + 1);
+    bool ok = n.size() <= 120 && n.find("..") == std::string::npos && n.find(':') == std::string::npos && n[0] != '/' && n[0] != '\\' &&
+              (_stricmp(ext.c_str(), "mp3") == 0 || _stricmp(ext.c_str(), "ogg") == 0 || _stricmp(ext.c_str(), "wav") == 0 ||
+               _stricmp(ext.c_str(), "flac") == 0);
+    std::wstring path;
+    if (ok) {
+        wchar_t w[MAX_PATH];
+        ok = MultiByteToWideChar(CP_UTF8, 0, n.c_str(), -1, w, MAX_PATH) > 0;
+        if (ok) {
+            path = g_folder + w;
+            for (wchar_t& c : path)
+                if (c == L'/') c = L'\\';
+            const DWORD a = GetFileAttributesW(path.c_str());
+            ok = a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+        }
+    }
+    if (!ok) {
+        char m[300];
+        snprintf(m, sizeof m, "chaos: lua: effect %s: sound \"%s\" isn't an .mp3, .ogg, .wav or .flac file in its pack's folder; it plays the default sound",
+                 effect ? effect : "?", name);
+        logLine(m);
+        return L"";
+    }
+    return path;
+}
 const char* optStr(lua_State* s, int t, const char* k, const char* dflt) {
     lua_getfield(s, t, k);
     const char* v = lua_isstring(s, -1) ? lua_tostring(s, -1) : dflt;
@@ -400,6 +911,7 @@ int cEffect(lua_State* s) {
     d.category = optStr(s, 1, "category", nullptr);
     d.desc = optStr(s, 1, "desc", nullptr);
     d.conflict = optStr(s, 1, "conflict", nullptr);
+    d.sound = optStr(s, 1, "sound", nullptr);
     const char* type = optStr(s, 1, "type", "instant");
     const std::string t = type ? type : "";
     d.length = t == "instant" ? CHAOS_INSTANT : t == "short" ? CHAOS_SHORT : t == "long" ? CHAOS_LONG : t == "meta" ? CHAOS_META : -1;
@@ -425,6 +937,7 @@ int cEffect(lua_State* s) {
     }
     fx.packN = before;
     g_packFx[size_t(before)].lua = int(g_fx.size());
+    g_packFx[size_t(before)].sound = soundPath(d.sound, d.name);
     g_fx.push_back(fx);
     lua_pushboolean(s, 1);
     return 1;
@@ -438,9 +951,12 @@ void fault(int fx, const char* where, const char* msg) {
 bool pcallRef(int ref, int fx, const char* where, int nargs, double arg, bool* result) {
     lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
     if (nargs) lua_pushnumber(L, arg);
+    const int was = g_curFx;
+    g_curFx = fx;
     g_callStart = GetTickCount64();
     const int st = lua_pcall(L, nargs, result ? 1 : 0, 0);
     g_callStart = 0;
+    g_curFx = was;
     if (st != LUA_OK) {
         fault(fx, where, lua_tostring(L, -1));
         lua_pop(L, 1);
@@ -496,9 +1012,33 @@ void open() {
                                    {"coords", cCoords}, {"vec", cVec}, {"nearbyPeds", cNearbyPeds}, {"nearbyVehicles", cNearbyVehicles},
                                    {"notify", cNotify}, {"log", cLog}, {"joaat", cJoaat}, {"modelKey", cModelKey}, {"now", cNow},
                                    {"push", cPush}, {"spawnVehicle", cSpawnVehicle}, {"spawnPed", cSpawnPed},
-                                   {"spawnObject", cSpawnObject}, {nullptr, nullptr}};
+                                   {"spawnObject", cSpawnObject}, {"mover", cMover}, {"pedsWide", cPedsWide},
+                                   {"vehiclesWide", cVehiclesWide}, {"canScan", cCanScan}, {"setWeather", cSetWeather},
+                                   {"clearWeather", cClearWeather}, {"gravity", cGravity}, {"canScale", cCanScale},
+                                   {"setScale", cSetScale}, {"clearScale", cClearScale}, {"save", cSave}, {"load", cLoad}, {"probe", cProbe}, {"giveWeapon", cGiveWeapon}, {"weapons", cWeapons},
+                                   {"teleport", cTeleport}, {"teleporting", cTeleporting}, {"canTeleport", cCanTeleport},
+                                   {"groundZ", cGroundZ}, {"groundOffset", cGroundOffset}, {"showAs", cShowAs}, {"reveal", cReveal},
+                                   {"rain", cRain}, {"stopRain", cStopRain}, {"changeBody", cChangeBody}, {"restoreBody", cRestoreBody},
+                                   {"canChangeBody", cCanChangeBody}, {"setHead", cSetHead}, {"canSetHead", cCanSetHead},
+                                   {"playerSize", cPlayerSize}, {"everyoneSize", cEveryoneSize}, {"canResize", cCanResize},
+                                   {"randomOutfit", cRandomOutfit}, {"canRandomOutfit", cCanRandomOutfit}, {"takeAPiss", cTakeAPiss},
+                                   {"peeing", cPeeing}, {"swapVehicle", cSwapVehicle}, {"canSwapVehicle", cCanSwapVehicle},
+                                   {"removeVehicle", cRemoveVehicle}, {"canRemoveVehicle", cCanRemoveVehicle}, {"eject", cEject},
+                                   {"lockIn", cLockIn}, {"detonate", cDetonate}, {"detonating", cDetonating},
+                                   {"liftTraffic", cLiftTraffic}, {"canLiftTraffic", cCanLiftTraffic}, {"upgradeVehicle", cUpgradeVehicle},
+                                   {"upgradeTraffic", cUpgradeTraffic}, {"canUpgrade", cCanUpgrade}, {"invisibleWall", cInvisibleWall},
+                                   {"canInvisibleWall", cCanInvisibleWall}, {"fakeCrash", cFakeCrash}, {"canFakeCrash", cCanFakeCrash},
+                                   {"spawnHostiles", cSpawnHostiles}, {"canSpawnHostiles", cCanSpawnHostiles},
+                                   {"randomLoadout", cRandomLoadout}, {"canRandomLoadout", cCanRandomLoadout},
+                                   {"launchersForEveryone", cLaunchersForEveryone}, {"canGiveLaunchers", cCanGiveLaunchers},
+                                   {"firstPerson", cFirstPerson}, {"canFirstPerson", cCanFirstPerson}, {"kickflip", cKickflip},
+                                   {"canKickflip", cCanKickflip}, {"throw", cThrow}, {"knockOut", cKnockOut}, {"knockedOut", cKnockedOut},
+                                   {"godMode", cGodMode}, {"setChaosSpeed", cSetChaosSpeed}, {"setEffectLength", cSetEffectLength},
+                                   {"setComboEffects", cSetComboEffects}, {"noChaos", cNoChaos}, {"hideUi", cHideUi},
+                                   {"reinvoke", cReinvoke}, {"hasHistory", cHasHistory},
+                                   {nullptr, nullptr}};
     luaL_newlib(L, api);
-    lua_pushinteger(L, 1);
+    lua_pushinteger(L, 3);  // v0.14.5: 3 (every built-in effect's helpers); v0.14.0: 2 (chaos.save / chaos.load)
     lua_setfield(L, -2, "version");
     lua_setglobal(L, "chaos");
     lua_atpanic(L, [](lua_State* s) -> int {
@@ -523,6 +1063,7 @@ void unload() {
     L = nullptr;
     g_fx.clear();
     g_cos.clear();
+    g_store.clear();  // read again from the files
 }
 void load() {
     const std::wstring root = menu::pluginDir() + L"ChaosVI\\effects\\";
@@ -564,7 +1105,8 @@ void load() {
             for (size_t got; (got = fread(buf, 1, sizeof buf, fp)) > 0 && src.size() < (4u << 20);) src.append(buf, got);
             fclose(fp);
             g_pack = packName;
-            g_loadingPack = packName;
+            g_folder = folder;
+            g_loadingPack = packNameFor(folder, packName);
             g_file = std::string(packName) + "/" + file;
             const int had = kCount;
             const std::string chunk = "@" + g_file;

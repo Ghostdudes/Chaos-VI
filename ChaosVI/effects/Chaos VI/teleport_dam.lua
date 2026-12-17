@@ -1,0 +1,9 @@
+-- The place is in _teleports.lua.
+chaos.effect{
+    name = "Teleport to Dawson Dam",
+    category = "Teleport",
+    type = "instant",
+    desc = "You're taken to Dawson Dam.",
+    usable = function() return ChaosVI.canTeleport() end,
+    start = function() ChaosVI.go(ChaosVI.placeByKey.dam) end,
+}

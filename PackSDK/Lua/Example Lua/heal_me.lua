@@ -4,6 +4,7 @@ chaos.effect{
     category = "Player",           -- an existing category adds to it
     type = "instant",
     desc = "Puts your health back to full.",
+    sound = "heal_me.ogg",         -- a sound file in this pack's folder (.mp3, .ogg, .wav or .flac), played when it starts
     startsOff = true,
     start = function()
         local me = chaos.player()

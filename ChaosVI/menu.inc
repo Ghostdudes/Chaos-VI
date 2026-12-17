@@ -46,7 +46,7 @@ bool g_dirty = false;
 ULONGLONG g_dirtyAt = 0;
 
 bool g_open = false;
-bool g_credit = true;  // v0.12.6: the credit on the Chaos Mode splash (the menu always shows it)
+bool g_splashOn = true;  // v0.13.6: the "Chaos VI by Ghostdudes" splash when Chaos Mode comes on (Developer Options)
 std::string g_closeKey = "Ctrl+.";  // shown in the keys line at the bottom
 KeroItem g_capture = 0;  // the Key row waiting for a key press, or 0
 std::string g_captureNote;  // why the last press wasn't taken
@@ -275,6 +275,12 @@ KeroItem add_link(KeroMenu m, const char* label, const char* desc, KeroMenu targ
     item(h)->link = target;
     return h;
 }
+// v0.13.6 (Workshop): a link with a word on its right, before the ">"
+KeroItem add_link_hint(KeroMenu m, const char* label, const char* desc, KeroMenu target, const char* hint) {
+    const KeroItem h = add_link(m, label, desc, target);
+    item(h)->hint = hint ? hint : "";
+    return h;
+}
 KeroItem add_action(KeroMenu m, const char* label, const char* desc, ActionFn fn, void* user) {
     const KeroItem h = addItem(m, Kind::Action, label, desc);
     item(h)->onAction = fn;
@@ -375,6 +381,12 @@ void back() {
     g_capture = 0;
     if (g_stack.size() > 1) g_stack.pop_back();
     else close();
+}
+// v0.13.6 (Workshop): a page opened from code, as a link would
+void pushPage(KeroMenu m) {
+    if (m < 1 || m > int(g_pages.size())) return;
+    g_stack.push_back(m);
+    settle();
 }
 void activate(Item& it, KeroItem h) {
     switch (it.kind) {
@@ -571,7 +583,10 @@ void draw() {
             if (it.onInfo) it.onInfo(it.user, buf, sizeof buf);
             drawText(buf, xr, ry + 0.004f, ts, kBlue, 2);
             break;
-        case Kind::Link: drawText(">", xr, ry + 0.004f, ts, kWhite, 2); break;
+        case Kind::Link:
+            drawText(">", xr, ry + 0.004f, ts, kWhite, 2);
+            if (!it.hint.empty()) drawText(it.hint.c_str(), xr - 0.014f, ry + 0.004f, ts, kBlue, 2);
+            break;
         case Kind::Key:
             if (g_capture == p.items[size_t(first + r)]) drawText("press a key...", xr, ry + 0.004f, ts, kBlue, 2);
             else drawText(keyLabel(it.i).c_str(), xr, ry + 0.004f, ts, kWhite, 2);

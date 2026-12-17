@@ -20,8 +20,30 @@
 
 #include <mmsystem.h>  // PlaySound: the detonator beep (v0.10.11)
 #pragma comment(lib, "winmm.lib")
+#include <winhttp.h>  // v0.13.6: the Workshop's downloads
+#include <bcrypt.h>   // v0.13.6: SHA-256 of downloaded pack files
+#pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "bcrypt.lib")
 #include "natives.h"  // ViceHook SDK: natives, plus main.h for drawRect / drawText / nativeExists
-#include "../PackSDK/chaosvi_pack.h"  // effect packs (v0.11.1)
+// v0.14.0: effects come from Lua packs only (C++ pack DLLs are no longer loaded). An effect a Lua file adds is
+// described by this, as the old C++ pack header did.
+enum ChaosLength { CHAOS_INSTANT = 0, CHAOS_SHORT = 1, CHAOS_LONG = 2, CHAOS_META = 3 };
+struct ChaosEffect {
+    const char* name;
+    const char* category;
+    int length;  // a ChaosLength
+    const char* desc;
+    void (*start)(void);
+    void (*tick)(double dt);
+    void (*stop)(void);
+    int (*usable)(void);
+    const char* conflict;  // effects with the same conflict name never run at once
+    int weight;            // 1-10 (0: 5)
+    int startsOff;         // off (weight 0) until turned on in the menu
+    const char* sound;     // v0.14.5: a sound file in the pack's folder, played when it starts (null: the default sound)
+};
+extern "C" int cvi_audio_play(const wchar_t* path, float volume);  // audio_impl.c (v0.14.5)
+extern "C" void cvi_audio_stop_all(void);
 #include "../lua/src/lua.h"  // v0.12.0: Lua effect packs (Lua compiled as C++, so no extern "C")
 #include "../lua/src/lualib.h"
 #include "../lua/src/lauxlib.h"
@@ -457,44 +479,6 @@ void throwPed(const Ped& p, Vector3 v) {
     throwEntity(p, v, false);
 }
 
-// Peds Go Flying (v0.13.1: Short, 150 m).
-struct PedsFly { double next = 0; int total = 0; std::vector<std::pair<Ped, double>> recent; } g_pgf;
-void pedsFlyTick(double) {
-    if (g_now < g_pgf.next) return;
-    g_pgf.next = g_now + 1.5;
-    g_pgf.recent.erase(std::remove_if(g_pgf.recent.begin(), g_pgf.recent.end(),
-                                      [](const std::pair<Ped, double>& x) { return g_now - x.second > 6.0; }),
-                       g_pgf.recent.end());
-    const Ped me = self();
-    const Vector3 c = coords(me);
-    for (const Ped& p : pedsWide(150.f, 80)) {
-        if (p == me || !exists(p) || PED::IS_PED_IN_ANY_VEHICLE(p, FALSE, FALSE, FALSE) || PED::IS_PED_DEAD_OR_DYING(p, TRUE)) continue;
-        if (std::any_of(g_pgf.recent.begin(), g_pgf.recent.end(), [&p](const std::pair<Ped, double>& x) { return x.first == p; })) continue;
-        const Vector3 at = coords(p);
-        float dx = at.x - c.x, dy = at.y - c.y;
-        const float l = std::sqrt(dx * dx + dy * dy);
-        if (l < 0.5f) { const float a = frand(0.f, 6.2832f); dx = std::cos(a); dy = std::sin(a); }
-        else { dx /= l; dy /= l; }
-        const float out = frand(10.f, 18.f);
-        throwPed(p, vec(dx * out + frand(-3.f, 3.f), dy * out + frand(-3.f, 3.f), frand(24.f, 32.f)));
-        g_pgf.recent.push_back({p, g_now});
-        ++g_pgf.total;
-    }
-}
-
-// ---- Yeets: thrown as a ragdoll on foot (throwMe); a vehicle takes a push (an impulse: its number is the change in speed)
-void yeet(bool sideways) {
-    const float a = frand(0.f, 6.2831853f);
-    if (inVehicle()) {
-        const Vehicle v = myVehicle();
-        if (sideways) push(v, std::cos(a) * 18.f, std::sin(a) * 18.f, 6.f);
-        else push(v, 0.f, 0.f, 22.f);
-        return;
-    }
-    if (sideways) throwMe(vec(std::cos(a) * 24.f, std::sin(a) * 24.f, 9.f));  // about 30 m sideways
-    else throwMe(vec(frand(-1.f, 1.f), frand(-1.f, 1.f), 24.f));              // about 30 m up
-}
-
 std::vector<Vehicle> g_light;
 float g_gravShare = 1.f;
 bool g_zeroG = false;
@@ -561,6 +545,18 @@ void gravStop() {
         g_fly.vdrag = 0.f;
     }
 }
+// v0.14.0: Low Gravity and Zero Gravity are Lua now; chaos.gravity(share) turns this on (share under 1) or off (1),
+// and the main loop ticks it while it's on. Clean Up Chaos turns it off too.
+bool g_gravOn = false;
+void gravHelper(float share) {
+    if (share >= 1.f) {
+        if (g_gravOn) gravStop();
+        g_gravOn = false;
+        return;
+    }
+    gravStart(std::max(0.f, share));
+    g_gravOn = true;
+}
 
 // ---- Weather (Kerosene weather.cpp: SET_WEATHER_TYPE takes 7 cells: hash, now, persist, overTime, seconds, flags, p6)
 constexpr uint64_t kSetWeather = 0x01F6A4A5A6E8B0E5ull;
@@ -599,223 +595,7 @@ void giveLoadout(Ped p, int index) {
     if (best) WEAPON::SET_CURRENT_PED_WEAPON(p, best, TRUE, 0, FALSE, FALSE, 0);
 }
 
-// ---- Turned peds (Kerosene sandbox.cpp Zombie Mode)
-struct Turned {
-    Ped p;
-    bool fighter;
-    int armTries = 0;  // Peds Riot: loadouts given so far (v0.10.29: some came away unarmed)
-    Ped target;        // v0.13.3: who it's fighting, kept for a while
-    double retarget = 0;
-};
-std::vector<Turned> g_turned;
-std::vector<Ped> g_riotQueue;
-std::vector<Ped> g_riotArmed;
-bool g_riotArmBusy = false;
-void riotArmPost();
-bool g_turnAll = false;  // true: every ped goes for you; false: they brawl with each other
-double g_turnNext = 0;
-
-void turnTick() {
-    if (g_now < g_turnNext) return;
-    g_turnNext = g_now + 1.0;
-    g_turned.erase(std::remove_if(g_turned.begin(), g_turned.end(), [](const Turned& t) { return !exists(t.p); }), g_turned.end());
-    static int turnTicks = 0;
-    const bool refill = g_turnAll || (++turnTicks % 3) == 1;
-    const float radius = g_turnAll ? 50.f : 120.f;
-    const size_t cap = g_turnAll ? 32 : 40;
-    std::vector<Ped> found;
-    if (refill) found = nearbyPeds(radius, int(cap));
-    if (refill && !g_turnAll && !g_turned.empty()) {
-        const Vector3 c = coords(self());
-        for (int k = 0; k < 3; ++k) pedsKnownTo(g_turned[size_t(rnd()) % g_turned.size()].p, c, radius, int(cap) * 2, found);
-    }
-    for (const Ped& p : found) {
-        // v0.10.20: people only (animals have no fists or combat attributes; Kerosene asks IS_PED_HUMAN before such tasks)
-        if (PED::IS_PED_DEAD_OR_DYING(p, TRUE) || g_turned.size() >= cap || !PED::IS_PED_HUMAN(p)) continue;
-        bool known = false;
-        for (const Turned& t : g_turned) known = known || t.p == p;
-        if (known) continue;
-        // v0.13.3: a rioter is armed first and only then sent to fight (a weapon handed over mid-fight is the likeliest
-        // cause of the game's crash); Everyone Hates You fights at once with fists
-        const bool fighter = g_turnAll;
-        if (g_turnAll) {  // Everyone Hates You: fists
-            const Hash fists = WEAPON::_GET_DEFAULT_UNARMED_WEAPON_HASH(p);
-            if (fists) WEAPON::SET_CURRENT_PED_WEAPON(p, fists, TRUE, 0, FALSE, FALSE, 0);
-            fightHard(p);
-        } else {  // Peds Riot: a random weapon from the riot pool each (riotArmJob), then the fight
-            PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(p, TRUE);
-            g_riotQueue.push_back(p);
-            PED::SET_PED_ACCURACY(p, 25 + rnd() % 40);
-        }
-        g_turned.push_back({p, fighter, g_turnAll ? 0 : 1});
-    }
-    const Ped me = self();
-    const Vector3 mine = coords(me);
-    // Where each one is and whether it's still up, read once (64 brawlers would be 4,000 reads a second otherwise).
-    std::vector<Vector3> at(g_turned.size());
-    std::vector<char> up(g_turned.size());
-    for (size_t i = 0; i < g_turned.size(); ++i) {
-        up[i] = !PED::IS_PED_DEAD_OR_DYING(g_turned[i].p, TRUE);
-        if (up[i]) at[i] = coords(g_turned[i].p);
-    }
-    static double nextArmCheck = 0;
-    if (!g_turnAll && g_now >= nextArmCheck && !g_riotArmBusy && g_riotQueue.empty()) {
-        nextArmCheck = g_now + 3.0;
-        for (size_t i = 0; i < g_turned.size(); ++i) {
-            Turned& z = g_turned[i];
-            if (!up[i] || z.armTries >= 3) continue;
-            if (std::find(g_riotArmed.begin(), g_riotArmed.end(), z.p) != g_riotArmed.end()) { z.armTries = 99; continue; }
-            ++z.armTries;
-            g_riotQueue.push_back(z.p);
-        }
-    }
-    if (!g_turnAll) riotArmPost();
-    for (size_t i = 0; i < g_turned.size() && !g_turnAll; ++i) {
-        Turned& z = g_turned[i];
-        if (z.fighter || !up[i]) continue;
-        const bool armed = std::find(g_riotArmed.begin(), g_riotArmed.end(), z.p) != g_riotArmed.end();
-        const bool queued = std::find(g_riotQueue.begin(), g_riotQueue.end(), z.p) != g_riotQueue.end();
-        if (armed || (z.armTries >= 3 && !queued)) {
-            fightHard(z.p);
-            z.fighter = true;
-        }
-    }
-    // v0.13.3: each fighter keeps its target 6-10 s (or until that one is down), and is only told again when it isn't
-    // fighting it: before, a new nearest or a one-in-three "go for you" each second re-tasked dozens of peds every second.
-    for (size_t i = 0; i < g_turned.size(); ++i) {
-        Turned& z = g_turned[i];
-        if (!z.fighter || !up[i]) continue;
-        if (!g_turnAll && (i + size_t(turnTicks)) % 2) continue;  // v0.13.4: each rioter every 2 s
-        if (z.target.valid() && g_now < z.retarget && exists(z.target) && !PED::IS_PED_DEAD_OR_DYING(z.target, TRUE)) {
-            if (!PED::IS_PED_IN_COMBAT(z.p, z.target) && rnd() % 3 == 0) TASK::TASK_COMBAT_PED(z.p, z.target, 0, 0, 0, 0);
-            continue;
-        }
-        Ped target;
-        if (g_turnAll) {
-            target = me;
-        } else {
-            float best = 1e9f;
-            for (size_t j = 0; j < g_turned.size(); ++j) {
-                if (j == i || !up[j]) continue;
-                const float d = dist(at[i], at[j]);
-                if (d < best) { best = d; target = g_turned[j].p; }
-            }
-            if (!target.valid() && dist(at[i], mine) < 30.f) target = me;
-            // v0.10.27 ("more aggressive toward player and each other"): one in three goes for you when you're near
-            if (dist(at[i], mine) < 60.f && rnd() % 3 == 0) target = me;
-        }
-        z.target = target;
-        z.retarget = g_now + 6.0 + frand(0.f, 4.f);
-        if (target.valid() && !PED::IS_PED_IN_COMBAT(z.p, target)) {
-            PED::REGISTER_TARGET(z.p, target, TRUE);
-            TASK::TASK_COMBAT_PED(z.p, target, 0, 0, 0, 0);
-        }
-    }
-}
-void turnStop() {
-    for (const Turned& t : g_turned)  // v0.13.3: the ones still waiting for a weapon too
-        if (exists(t.p) && !PED::IS_PED_DEAD_OR_DYING(t.p, TRUE)) {
-            PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(t.p, FALSE);
-            TASK::CLEAR_PED_TASKS(t.p, FALSE, FALSE);
-        }
-    g_turned.clear();
-    g_riotQueue.clear();
-    g_riotArmed.clear();
-}
-
-// ---- Floaters (Kerosene sandbox.cpp Gravity Inverter)
-struct Floater {
-    Entity e;
-    float baseZ;
-    double kicked;
-    bool ped;
-};
-std::vector<Floater> g_floaters;
-double g_floatNext = 0;
-constexpr float kLift = 6.f, kCeiling = 15.f;
-
-void floatTick() {
-    if (g_now >= g_floatNext) {
-        g_floatNext = g_now + 0.2;
-        g_floaters.erase(std::remove_if(g_floaters.begin(), g_floaters.end(), [](const Floater& f) { return !exists(f.e); }),
-                         g_floaters.end());
-        auto add = [&](const Entity& e, bool ped) {
-            if (g_floaters.size() >= 50) return;
-            for (const Floater& f : g_floaters)
-                if (f.e == e) return;
-            ENTITY::SET_ENTITY_HAS_GRAVITY(e, FALSE);
-            if (ped) PED::SET_PED_CAN_RAGDOLL(e, TRUE);
-            push(e, 0.f, 0.f, kLift);
-            g_floaters.push_back({e, coords(e).z, g_now, ped});
-        };
-        for (const Ped& p : nearbyPeds(35.f, 30)) add(p, true);
-        for (const Vehicle& v : nearbyVehicles(35.f, 20)) add(v, false);
-    }
-    for (Floater& f : g_floaters) {
-        const float z = coords(f.e).z;
-        const bool atTop = z >= f.baseZ + kCeiling;
-        if (!f.ped) {
-            if (atTop) ENTITY::SET_ENTITY_VELOCITY(f.e, vec(0.f, 0.f, 0.f));
-            else if (z < f.baseZ + 0.5f && g_now - f.kicked > 0.6) { push(f.e, 0.f, 0.f, kLift); f.kicked = g_now; }
-            continue;
-        }
-        if (z < f.baseZ + 0.5f && !PED::IS_PED_RAGDOLL(f.e) && g_now - f.kicked > 0.6) {
-            push(f.e, 0.f, 0.f, kLift);
-            f.kicked = g_now;
-            continue;
-        }
-        ENTITY::SET_ENTITY_VELOCITY(f.e, vec(0.f, 0.f, atTop ? 0.f : kLift));
-    }
-}
-void floatStop() {
-    for (const Floater& f : g_floaters)
-        if (exists(f.e)) ENTITY::SET_ENTITY_HAS_GRAVITY(f.e, TRUE);
-    g_floaters.clear();
-}
-
-double g_quakeCam = 0, g_quakeNext = 0;
-void quakeTick() {
-    constexpr float s = 4.f, radius = 60.f;
-    if (g_now >= g_quakeCam) {
-        g_quakeCam = g_now + 0.35 + (rnd() % 30) / 100.0;
-        CAM::SHAKE_GAMEPLAY_CAM(int(joaat("JOLT_SHAKE")), 0.15f * s);
-    }
-    if (g_now < g_quakeNext) return;
-    g_quakeNext = g_now + 0.15 + (rnd() % 12) / 100.0;
-    const Vector3 c = coords(self());
-    for (const Ped& p : nearbyPeds(radius, 30)) {
-        if (PED::IS_PED_IN_ANY_VEHICLE(p, FALSE, FALSE, FALSE)) continue;
-        const float k = s * (1.f - 0.6f * dist(coords(p), c) / radius);
-        if (rnd() % 1000 < int(k * 6.f)) {
-            PED::SET_PED_CAN_RAGDOLL(p, TRUE);
-            push(p, frand(-k, k) * 0.8f, frand(-k, k) * 0.8f, k * 0.9f);
-        }
-    }
-    for (const Vehicle& v : nearbyVehicles(radius, 20))
-        if (rnd() % 3 == 0) push(v, frand(-1.f, 1.f), frand(-1.f, 1.f), frand(1.f, 2.5f));
-}
-
-// ---- Meteor shower (Kerosene sandbox.cpp meteorTick, type 0 as Explosive Landing uses)
-double g_meteorNext = 0;
-void meteorTick() {
-    if (g_now < g_meteorNext) return;
-    g_meteorNext = g_now + 0.6;
-    const Vector3 c = coords(self());
-    const float a = frand(0.f, 6.2831853f), d = frand(12.f, 55.f);
-    FIRE::ADD_EXPLOSION(vec(c.x + std::cos(a) * d, c.y + std::sin(a) * d, c.z), 0, 1.0f, TRUE, FALSE, 0.4f);
-}
-
-// ---- Time lapse: the clock runs about 4 game hours a real second
-double g_lapseAcc = 0;
-void lapseTick(double dt) {
-    g_lapseAcc += dt * 240.0;  // game minutes
-    if (g_lapseAcc < 5.0) return;
-    const int add = int(g_lapseAcc);
-    g_lapseAcc -= add;
-    int m = CLOCK::GET_CLOCK_HOURS() * 60 + CLOCK::GET_CLOCK_MINUTES() + add;
-    m %= 24 * 60;
-    CLOCK::SET_CLOCK_TIME(m / 60, m % 60, 0, FALSE);
-}
+// Anti-Gravity Zone, Earthquake, Meteor Shower and Time Lapse moved to Lua in v0.14.0 (effects\Chaos VI\).
 
 // ---- Ejector seat (Kerosene sandbox.cpp eject): out of the seat, sent up, no damage until you land
 double g_ejectFrom = -1;
@@ -1613,19 +1393,6 @@ void boomStart() {
     g_swapBusy = true;
     if (!postJob(swapJob, const_cast<CarModel*>(boomazoom())))
         g_swapBusy = false;
-}
-
-constexpr uint64_t kSetPetrol = 0x27AF2B2CB362AC7Bull, kReadPetrol = 0x9D3825FF88C2ACF0ull;
-bool fumesOk() { return inVehicle() && nativeExists(kSetPetrol); }
-void fumesStart() {
-    const Vehicle v = myVehicle();
-    if (!exists(v)) return;
-    vh::invoke<void>(kSetPetrol, v, 0.05f);
-    char m[140];
-    alignas(16) float cap[4] = {}, lvl[4] = {};
-    if (nativeExists(kReadPetrol)) vh::invoke<void>(kReadPetrol, v, cap, lvl);
-    snprintf(m, sizeof m, "chaos: Running on Fumes: tank now %.1f of %.1f", lvl[0], cap[0]);
-    logLine(m);
 }
 
 // ---- Remove Current Vehicle (v0.10.19): the vehicle you're in is gone and you fly on at its speed, as a ragdoll (a
@@ -3460,48 +3227,66 @@ void sizeAfterTick() {
         g_sizeBack.pop_back();
     }
 }
-struct Place { const char* name; float x, y, z = 0.f, heading = -1.f; };
-const Place kPlaces[] = {
-    {"Leonida State Prison", -5061.067f, 1774.048f, 30.080f, 1.3712f},
-    {"Mile Zero Air Station", -6956.5f, -6402.9f},
-    {"Wild Hog Point", -7507.229f, 3263.272f, 36.856f, 0.3561f},
-    {"Buckskin Swamp", -3845.4f, 1432.1f},
-    {"Dawson Dam", -2868.944f, 6826.856f, 118.375f, 4.0691f},
-    {"Allied Crystal Stadium", -2735.3f, 4693.6f},
-    {"Tortoise Head Power Station", -1585.224f, -3697.021f, 6.789f, 1.6508f},
-    {"the Lighthouse (Lummox County)", -3988.3f, 8616.2f},
-};
-constexpr int kPlaceCount = int(sizeof kPlaces / sizeof *kPlaces), kQuarry = 100, kWaypoint = 101;
-Vector3 g_wpAt{};
-bool waypointSet() { return HUD::IS_WAYPOINT_ACTIVE() != FALSE; }
-struct Quarry { bool set = false; float x = 0, y = 0, z = 0; } g_quarry;
+// ---- Teleports: the landing job behind chaos.teleport (v0.14.2; the places and the fakes are Lua files now, in
+// effects\Chaos VI\). Kerosene's way to land (teleport.cpp findGround): you (and the vehicle you're in) held frozen at
+// 40, 140, 8, 280, 450, 650 and 850 m over the spot in turn (a height hint 30 m over it first), collision asked for
+// there and at 20 m, and the game's ground height (GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD from 1000 m) asked every
+// frame, 10 s at most; then held just over it until the answer stays put 0.2 s and collision around you is loaded
+// (0.6 s at least, 1.5 s at most). A ped's origin goes 1 m over the ground, a vehicle's its model's base height + 0.3 m.
+// A given height that's trusted (a saved spot: z where you stood, feet 1 m lower) wins over found ground more than 3 m
+// off it, or none (a roof, the top of a dam). No ground in 10 s and no trusted height: back where you were.
+// Exact: put at the spot as given (the way back of a fake), held until collision there is loaded (1.5 s at most).
+// Worker fiber.
+enum TpMode { TP_GROUND = 0, TP_HINT = 1, TP_EXACT = 2 };
+struct TpTarget { std::string name; float x = 0, y = 0, z = 0, heading = -1.f; int mode = TP_GROUND; };
+TpTarget g_tpTarget;
 bool g_tpBusy = false;
-void KEROSENE_CALL tpJob(void* user) {
+bool groundBelow(Vector3 at, float* z) {
+    alignas(16) float found[4] = {}, normal[4] = {};
+    if (!MISC::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD(at, reinterpret_cast<Any>(found), reinterpret_cast<Any>(normal))) return false;
+    *z = found[0];
+    return std::isfinite(*z) != 0;
+}
+float groundLift(const Entity& e) {
+    return ENTITY::IS_ENTITY_A_VEHICLE(e) ? modelBase(vh::invoke<uint64_t>(kGetEntityModel, e)) + 0.3f : 1.0f;
+}
+void tpExact(const Entity& e, Vector3 at, float heading) {
+    ENTITY::FREEZE_ENTITY_POSITION(e, TRUE);
+    const double t = g_now;
+    while (exists(e) && g_now - t < 1.5) {
+        STREAMING::REQUEST_COLLISION_AT_COORD(at);
+        ENTITY::SET_ENTITY_COORDS(e, at, FALSE, FALSE, FALSE, FALSE, -1.0f);
+        if (heading >= 0.f) ENTITY::SET_ENTITY_HEADING(e, heading);
+        if (g_now - t > 0.2 && ENTITY::HAS_COLLISION_LOADED_AROUND_ENTITY(e)) break;
+        WAIT(0);
+    }
+}
+void KEROSENE_CALL tpJob(void*) {
     struct Done { ~Done() { g_tpBusy = false; } } done;
-    const int which = int(reinterpret_cast<intptr_t>(user));
-    const bool quarry = which == kQuarry, wp = which == kWaypoint;
-    const char* name = quarry ? "the Quarry" : wp ? "the waypoint" : kPlaces[which].name;
-    const float x = quarry ? g_quarry.x : wp ? g_wpAt.x : kPlaces[which].x, y = quarry ? g_quarry.y : wp ? g_wpAt.y : kPlaces[which].y;
-    const Ped me = self();
-    const bool car = inVehicle();
-    const Entity e = car ? Entity(myVehicle()) : Entity(me);
+    const TpTarget t = g_tpTarget;
+    const char* name = t.name.empty() ? "a spot" : t.name.c_str();
+    const Entity e = inVehicle() ? Entity(myVehicle()) : Entity(self());
     if (!exists(e)) return;
-    const float lift = car ? modelBase(vh::invoke<uint64_t>(kGetEntityModel, e)) + 0.3f : 1.0f;
+    char m[200];
+    if (t.mode == TP_EXACT) {
+        tpExact(e, vec(t.x, t.y, t.z), t.heading);
+        if (exists(e)) {
+            ENTITY::FREEZE_ENTITY_POSITION(e, FALSE);
+            ENTITY::SET_ENTITY_VELOCITY(e, vec(0.f, 0.f, 0.f));
+        }
+        snprintf(m, sizeof m, "chaos: Teleport: %s, exactly (%.1f, %.1f, %.1f)", name, t.x, t.y, t.z);
+        logLine(m);
+        return;
+    }
+    const float x = t.x, y = t.y;
+    const float lift = groundLift(e);
     const Vector3 from = coords(e);
     struct Step { float h; double secs; };
     std::vector<Step> steps = {{40.f, 1.4}, {140.f, 0.7}, {8.f, 0.7}, {280.f, 0.6}, {450.f, 0.6}, {650.f, 0.6}, {850.f, 0.6}};
-    if (quarry) steps.insert(steps.begin(), Step{g_quarry.z + 30.f, 0.7});
-    if (wp && g_wpAt.z > 1.f) steps.insert(steps.begin(), Step{g_wpAt.z + 30.f, 0.7});  // the waypoint's own height first
-    const Place* pl = !quarry && !wp ? &kPlaces[which] : nullptr;
-    const bool saved = pl && pl->z != 0.f;  // a bookmarked height (feet 1 m below it)
-    if (saved) steps.insert(steps.begin(), Step{pl->z + 30.f, 0.7});
-    auto groundAt = [x, y](float* z) {
-        alignas(16) float found[4] = {}, normal[4] = {};
-        if (!MISC::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD(vec(x, y, 1000.f), reinterpret_cast<Any>(found), reinterpret_cast<Any>(normal)))
-            return false;
-        *z = found[0];
-        return std::isfinite(*z) != 0;
-    };
+    const bool hint = t.z > 1.f;
+    const bool trusted = hint && t.mode == TP_GROUND;
+    if (hint) steps.insert(steps.begin(), Step{t.z + 30.f, 0.7});
+    auto groundAt = [x, y](float* z) { return groundBelow(vec(x, y, 1000.f), z); };
     ENTITY::FREEZE_ENTITY_POSITION(e, TRUE);
     float ground = 0.f;
     bool found = false;
@@ -3534,17 +3319,17 @@ void KEROSENE_CALL tpJob(void* user) {
             WAIT(0);
         }
     }
-    char m[160];
-    if (saved && (!found || std::fabs(ground - (pl->z - 1.f)) > 3.f)) {  // a roof or the dam's top: where you stood
-        ground = pl->z - 1.f;
+    if (!exists(e)) return;
+    if (trusted && (!found || std::fabs(ground - (t.z - 1.f)) > 3.f)) {  // a roof or the dam's top: where you stood
+        ground = t.z - 1.f;
         found = true;
     }
-    if (found || quarry) {
-        const float z = (found ? ground : g_quarry.z) + lift;
+    if (found) {
+        const float z = ground + lift;
         ENTITY::SET_ENTITY_COORDS(e, vec(x, y, z), FALSE, FALSE, FALSE, FALSE, -1.0f);
-        if (pl && pl->heading >= 0.f) ENTITY::SET_ENTITY_HEADING(e, pl->heading);
-        snprintf(m, sizeof m, "chaos: Teleport: %s (%.1f, %.1f, %.1f)%s", name, x, y, z, found ? "" : ", the saved height (no ground answer)");
-        notify(name);
+        if (t.heading >= 0.f) ENTITY::SET_ENTITY_HEADING(e, t.heading);
+        snprintf(m, sizeof m, "chaos: Teleport: %s (%.1f, %.1f, %.1f)", name, x, y, z);
+        if (!t.name.empty()) notify(t.name.c_str());
     } else {
         ENTITY::SET_ENTITY_COORDS(e, from, FALSE, FALSE, FALSE, FALSE, -1.0f);
         snprintf(m, sizeof m, "chaos: Teleport: no ground found at %s (%.1f, %.1f) in 10 s: back where you were", name, x, y);
@@ -3555,72 +3340,16 @@ void KEROSENE_CALL tpJob(void* user) {
     ENTITY::SET_ENTITY_VELOCITY(e, vec(0.f, 0.f, 0.f));
 }
 bool tpOk() { return !g_tpBusy && exists(self()) && !PED::IS_PED_DEAD_OR_DYING(self(), TRUE); }
-void tpStart(int which) {
+bool tpBegin(const TpTarget& t) {
+    if (!tpOk()) return false;
+    g_tpTarget = t;
     g_tpBusy = true;
-    if (!postJob(tpJob, reinterpret_cast<void*>(intptr_t(which)))) g_tpBusy = false;
+    if (!postJob(tpJob, nullptr)) { g_tpBusy = false; return false; }
+    return true;
 }
-
-// ---- Fake Teleport, Fake Fake Teleport (v0.10.27; V: MiscFakeTeleport, MiscFakeFakeTeleport). The list shows a real
-// teleport ("Teleport to the Dam") and you go there; 4-6 s later you're put back where you were and the list shows
-// Fake Teleport. Fake Fake Teleport does the same, then 3 s later sends you there again, for real this time. The way
-// back is a plain move to where you were (its collision is still loaded a few seconds on). Worker fiber.
-const char* const kTpEffect[] = {"Teleport to Leonida State Prison", "Teleport to Mile Zero Air Station", "Teleport to Wild Hog Point",
-                                 "Teleport to Buckskin Swamp", "Teleport to Dawson Dam", "Teleport to Allied Crystal Stadium",
-                                 "Teleport to Tortoise Head Power Station", "Teleport to the Lighthouse"};
-static_assert(sizeof kTpEffect / sizeof *kTpEffect == sizeof kPlaces / sizeof *kPlaces, "a name for every place");
 int effectIndex(const char* name);
-std::vector<int> g_reveal;  // effects to show in the list now (onTick adds them)
+std::vector<std::pair<int, int>> g_reveal;  // {effect to show, the effect whose line it replaces}: chaos.reveal (onTick)
 extern int g_cleanGen;
-void tpBack(Entity e, Vector3 at, float heading) {
-    if (!exists(e)) e = inVehicle() ? Entity(myVehicle()) : Entity(self());
-    if (!exists(e)) return;
-    ENTITY::FREEZE_ENTITY_POSITION(e, TRUE);
-    const double t = g_now;
-    while (exists(e) && g_now - t < 1.5) {
-        STREAMING::REQUEST_COLLISION_AT_COORD(at);
-        ENTITY::SET_ENTITY_COORDS(e, at, FALSE, FALSE, FALSE, FALSE, -1.0f);
-        ENTITY::SET_ENTITY_HEADING(e, heading);
-        if (g_now - t > 0.2 && ENTITY::HAS_COLLISION_LOADED_AROUND_ENTITY(e)) break;
-        WAIT(0);
-    }
-    if (!exists(e)) return;
-    ENTITY::FREEZE_ENTITY_POSITION(e, FALSE);
-    ENTITY::SET_ENTITY_VELOCITY(e, vec(0.f, 0.f, 0.f));
-}
-const char* const kFakeNames[] = {"", "Fake Teleport", "Fake Fake Teleport", "Fake Fake Fake Teleport", "Fake Fake Fake Fake Teleport"};
-void KEROSENE_CALL fakeJob(void* user) {
-    struct Done { ~Done() { g_tpBusy = false; } } done;
-    const int v = int(reinterpret_cast<intptr_t>(user));
-    const int place = v & 0xFF;
-    const int depth = std::max(1, std::min(4, v >> 8));
-    const int gen = g_cleanGen;
-    const Entity e = inVehicle() ? Entity(myVehicle()) : Entity(self());
-    if (!exists(e)) return;
-    const Vector3 from = coords(e);
-    const float heading = ENTITY::GET_ENTITY_HEADING(e);
-    for (int move = 0; move <= depth; ++move) {
-        if (move > 0) {
-            for (const double t = g_now + (move == 1 ? 4.0 + frand(0.f, 2.f) : 2.5 + frand(0.f, 1.5f)); g_now < t;) {
-                if (g_cleanGen != gen) return;
-                WAIT(100);
-            }
-        }
-        const bool there = move % 2 == 0;
-        if (there) tpJob(reinterpret_cast<void*>(intptr_t(place)));
-        else tpBack(e, from, heading);
-        g_tpBusy = true;
-        if (move >= 1) g_reveal.push_back(effectIndex(kFakeNames[std::min(move, 4)]));
-    }
-    char m[100];
-    snprintf(m, sizeof m, "chaos: %s: done (%s)", kFakeNames[depth], depth % 2 ? "back where you were" : "there for real");
-    logLine(m);
-}
-void fakeStart(int depth) {
-    const int place = rnd() % kPlaceCount;
-    g_shownAs = effectIndex(kTpEffect[place]);
-    g_tpBusy = true;
-    if (!postJob(fakeJob, reinterpret_cast<void*>(intptr_t(place | (depth << 8))))) g_tpBusy = false;
-}
 bool g_crashBusy = false;
 void crashSlow(double secs, DWORD frameMs) {  // the game runs at about 1000 / frameMs fps for secs (real time)
     const ULONGLONG end = GetTickCount64() + ULONGLONG(secs * 1000.0);
@@ -3713,29 +3442,6 @@ bool isGuard(const Entity&) { return false; }
 void guardTick() {}
 void drawGuardTags() {}
 void dismissGuards() {}
-void quarryLoad() {
-    g_quarry = Quarry{true, -4168.17f, -1226.94f, 14.87f};
-    for (const auto& kv : menu::g_ini)
-        if (kv.first == "spots/quarry" && sscanf(kv.second.c_str(), "%f,%f,%f", &g_quarry.x, &g_quarry.y, &g_quarry.z) == 3) g_quarry.set = true;
-}
-void KEROSENE_CALL onSaveQuarry(void*) {
-    const Ped me = self();
-    if (!exists(me) || inVehicle()) { notify("Stand at the quarry on foot first"); return; }
-    const Vector3 c = coords(me);
-    g_quarry = Quarry{true, c.x, c.y, c.z - 1.0f};  // the feet
-    char v[64];
-    snprintf(v, sizeof v, "%.2f,%.2f,%.2f", g_quarry.x, g_quarry.y, g_quarry.z);
-    bool had = false;
-    for (auto& kv : menu::g_ini)
-        if (kv.first == "spots/quarry") { kv.second = v; had = true; }
-    if (!had) menu::g_ini.emplace_back("spots/quarry", v);
-    menu::g_dirty = true;
-    menu::g_dirtyAt = GetTickCount64();
-    char m[96];
-    snprintf(m, sizeof m, "chaos: Quarry spot saved: %s", v);
-    logLine(m);
-    notify("Quarry spot saved");
-}
 
 // ---- A beep (v0.10.11): GTA VI's NativeDB names no frontend sound natives, so a short tone is played through Windows
 // (PlaySound from memory, async). OBS's desktop audio picks it up like the game's. The tones are made once.
@@ -3800,34 +3506,6 @@ void bombTick() {
     drawText(t, 0.5f, 0.12f, 0.045f, std::fmod(left, 0.5) < 0.25 ? 0xFF3030FFu : 0xFFFFFFFFu, 1);
 }
 
-// ---- Vehicles Explode on Impact (v0.10.11): for its time, any vehicle near you (yours too) that crashes blows up. A
-// crash: its speed falls by more than 2.5 m/s within a tick at over 50 m/s2 of deceleration (about 5 g; hard braking is
-// about 1 g), or its body loses more than 25 health at speed. Read every tick, each against its last reading.
-struct Moving { Vehicle v; float speed, body; double t; };
-std::vector<Moving> g_moving;
-void impactTick(double) {
-    std::vector<Vehicle> list = nearbyVehicles(100.f, 40);
-    if (inVehicle()) list.push_back(myVehicle());
-    std::vector<Moving> next;
-    for (const Vehicle& v : list) {
-        if (!exists(v) || ENTITY::IS_ENTITY_DEAD(v)) continue;
-        const float speed = ENTITY::GET_ENTITY_SPEED(v), body = VEHICLE::GET_VEHICLE_BODY_HEALTH(v);
-        const auto prev = std::find_if(g_moving.begin(), g_moving.end(), [&v](const Moving& m) { return m.v == v; });
-        if (prev != g_moving.end()) {
-            const double dt = std::max(0.001, g_now - prev->t);
-            const float drop = prev->speed - speed;
-            const bool crash = (drop > 2.5f && drop / dt > 50.0 && prev->speed > 5.f) || (prev->body - body > 25.f && prev->speed > 4.f);
-            if (crash) {
-                VEHICLE::EXPLODE_VEHICLE(v, TRUE, FALSE, Entity{});
-                continue;
-            }
-        }
-        next.push_back({v, speed, body, g_now});
-    }
-    g_moving.swap(next);
-}
-void impactStop() { g_moving.clear(); }
-
 // ---- Random Upgrades (v0.10.11): every vehicle near you, yours too, gets a random version from its model's own kits
 // (Kerosene's vehicle presets: tuned, lifted, police, taxi, liveries... what the game's shops and traffic use), through
 // _APPLY_VEHICLE_PRESET_BY_HASH, the same call Replace Vehicle uses. The game's own "fit this part" natives change
@@ -3861,25 +3539,6 @@ void upgradeAll(bool mine) {
     char m[96];
     snprintf(m, sizeof m, "chaos: Random Upgrade %s: %d of %d vehicles got a random version", mine ? "Current Vehicle" : "Traffic", done, int(list.size()));
     logLine(m);
-}
-
-std::vector<std::pair<Vehicle, double>> g_launched;
-double g_launchNext = 0;
-int g_launchCount = 0;
-void launchTick(double) {
-    if (g_now < g_launchNext) return;
-    g_launchNext = g_now + 0.75;
-    g_launched.erase(std::remove_if(g_launched.begin(), g_launched.end(),
-                                    [](const std::pair<Vehicle, double>& x) { return !exists(x.first) || g_now - x.second > 4.0; }),
-                     g_launched.end());
-    const Vehicle mine = myVehicle();
-    for (const Vehicle& v : vehiclesWide(300.f, 120)) {
-        if (v == mine || !exists(v) || ENTITY::IS_ENTITY_IN_AIR(v)) continue;
-        if (std::any_of(g_launched.begin(), g_launched.end(), [&v](const std::pair<Vehicle, double>& x) { return x.first == v; })) continue;
-        push(v, frand(-5.f, 5.f), frand(-5.f, 5.f), 34.f);
-        g_launched.push_back({v, g_now});
-        ++g_launchCount;
-    }
 }
 
 constexpr uint64_t kPartSlot = 0xAC7E989CA0303B7Aull, kFitPart = 0xF8D9720AB9633C40ull;
@@ -4324,296 +3983,12 @@ void wallLeft() {  // UI fiber, every frame: the wall's time is up
 // ---- Flat Tire (v0.10.3; asked for in place of a wheel coming off, which GTA VI has no native for): one tire that
 // isn't flat yet goes down to the rim. Wheel ids as in GTA V: 0/1 front left/right, 2/3 middle, 4/5 rear (a bike's
 // are 0 and 4). Tried in random order until one reads as burst. SET_VEHICLE_TYRE_BURST is an inferred-medium name.
-void flatTire() {
-    const Vehicle v = myVehicle();
-    if (!exists(v)) return;
-    VEHICLE::SET_VEHICLE_TYRES_CAN_BURST(v, TRUE);  // bulletproof tires too
-    int ids[] = {0, 1, 4, 5, 2, 3};
-    for (int i = 5; i > 0; --i) std::swap(ids[i], ids[rnd() % (i + 1)]);
-    {
-        const int pick[] = {0, 1, 4, 5};
-        const int id = pick[rnd() % 4];
-        VEHICLE::SET_VEHICLE_TYRE_BURST(v, id, TRUE, 1000.f);
-        char m[64];
-        snprintf(m, sizeof m, "chaos: Flat Tire: wheel %d", id);
-        logLine(m);
-        return;
-    }
-    for (int id : ids) {
-        if (VEHICLE::IS_VEHICLE_TYRE_BURST(v, id, TRUE)) continue;
-        VEHICLE::SET_VEHICLE_TYRE_BURST(v, id, TRUE, 1000.f);
-        if (VEHICLE::IS_VEHICLE_TYRE_BURST(v, id, FALSE)) {
-            char m[64];
-            snprintf(m, sizeof m, "chaos: Flat Tire: wheel %d", id);
-            logLine(m);
-            return;
-        }
-    }
-    logLine("chaos: Flat Tire: no wheel read as burst afterwards");
-}
 
 // ---- Flip Vehicle (v0.10.3): your vehicle turned upside down, rolled half a turn about its own length, keeping its
 // heading and speed. Lifted 1.2 m first so the roof doesn't land inside the road (less under a ceiling). Entity
 // rotations are radians on 1.0.2.1 (Kerosene spooner.cpp), order 2: x pitch, y roll, z yaw.
-void flipVehicle() {
-    const Vehicle v = myVehicle();
-    if (!exists(v)) return;
-    const float speed = ENTITY::GET_ENTITY_SPEED(v);
-    const Vector3 r = ENTITY::GET_ENTITY_ROTATION(v, 2);
-    const bool degrees = std::fabs(r.x) > 6.4f || std::fabs(r.y) > 6.4f || std::fabs(r.z) > 6.4f;
-    const float half = degrees ? 180.f : 3.14159265f;
-    const Vector3 at = coords(v);
-    float lift = 1.2f;
-    Vector3 hit{};
-    if (probe(at, vec(at.x, at.y, at.z + lift + 1.5f), v, &hit)) lift = std::max(0.f, hit.z - at.z - 1.5f);
-    ENTITY::SET_ENTITY_COORDS_NO_OFFSET(v, vec(at.x, at.y, at.z + lift), FALSE, FALSE, FALSE, -1.0f);
-    // Upright, a roll of 0 becomes half a turn; already over, it comes back up.
-    const float roll = std::fabs(r.y) > half * 0.5f ? 0.f : half;
-    ENTITY::SET_ENTITY_ROTATION(v, vec(0.f, roll, r.z), 2, TRUE);
-    PHYSICS::ACTIVATE_PHYSICS(v);
-    if (speed > 1.f) VEHICLE::SET_VEHICLE_FORWARD_SPEED(v, speed, FALSE);
-    char m[96];
-    snprintf(m, sizeof m, "chaos: Flip Vehicle: rotation was %.2f %.2f %.2f (%s), lifted %.1f m, %.1f m/s", r.x, r.y, r.z,
-             degrees ? "degrees" : "radians", lift, speed);
-    logLine(m);
-}
 
 bool wild(const Entity& e) { return exists(e) && e != self() && !ENTITY::IS_ENTITY_A_MISSION_ENTITY(e); }
-// Explosive Peds (V: PedsExplosive): a ped near you that's hurt, knocked over or killed blows up. Each is read on first
-// sight (health, down, ragdoll) and blows up on a change from that: a hit by a car, a punch, a fall, a shot.
-struct PedSeen { Ped p; int hp; bool down, rag; };
-std::vector<PedSeen> g_pedSeen;
-std::vector<Ped> g_pedBoomed;
-double g_pedBoomNext = 0;
-void explosivePedsTick(double) {
-    if (g_now < g_pedBoomNext) return;
-    g_pedBoomNext = g_now + 0.1;
-    int booms = 0;
-    std::vector<PedSeen> next;
-    for (const Ped& p : nearbyPeds(70.f, 48)) {
-        if (!exists(p) || std::find(g_pedBoomed.begin(), g_pedBoomed.end(), p) != g_pedBoomed.end()) continue;
-        const int hp = ENTITY::GET_ENTITY_HEALTH(p);
-        const bool down = PED::IS_PED_DEAD_OR_DYING(p, TRUE) != FALSE, rag = PED::IS_PED_RAGDOLL(p) != FALSE;
-        const auto was = std::find_if(g_pedSeen.begin(), g_pedSeen.end(), [&p](const PedSeen& x) { return x.p == p; });
-        if (was != g_pedSeen.end() && booms < 4 && ((down && !was->down) || (rag && !was->rag) || hp < was->hp - 5)) {
-            const Vector3 c = coords(p);
-            FIRE::ADD_EXPLOSION(c, 0, 1.0f, TRUE, FALSE, 0.4f);
-            g_pedBoomed.push_back(p);
-            ++booms;
-            continue;
-        }
-        next.push_back({p, hp, down, rag});
-    }
-    g_pedSeen.swap(next);
-    if (g_pedBoomed.size() > 200) g_pedBoomed.erase(g_pedBoomed.begin(), g_pedBoomed.begin() + 100);
-}
-void explosivePedsStop() { g_pedSeen.clear(); g_pedBoomed.clear(); }
-// Peds changed for an effect's time and put back at its end: frozen, invisible, invincible (V: PedsFrozen,
-// PedsInvisiblePeds, PedsInvinciblePeds).
-struct Held { std::vector<Entity> list; double next = 0; };
-Held g_frozen, g_hidden, g_tough, g_locked, g_limited;
-template <typename F> void holdPeds(Held& h, F apply) {
-    if (g_now < h.next) return;
-    h.next = g_now + 0.5;
-    for (const Ped& p : nearbyPeds(70.f, 48)) {
-        if (!wild(p) || std::find(h.list.begin(), h.list.end(), p) != h.list.end()) continue;
-        apply(p);
-        h.list.push_back(p);
-    }
-}
-template <typename F> void releaseAll(Held& h, F undo) {
-    for (const Entity& e : h.list)
-        if (exists(e)) undo(e);
-    h.list.clear();
-    h.next = 0;
-}
-int g_frozenCount = 0;
-struct DanceAnim { uint32_t hash; uint8_t who; };  // who: 1 men, 2 women, 3 both
-const DanceAnim kDances[] = {
-    {0xA9227024u, 3}, {0x4C47DFD6u, 3}, {0xCB4A4E11u, 2}, {0x8577605Bu, 2}, {0xC8C29E86u, 2}, {0xD6B091A2u, 2}, {0x214E873Du, 2},
-    {0x53C30AFBu, 2}, {0x1A2F6C3Cu, 3}, {0x92CC5281u, 3}, {0xDDE17995u, 3}, {0x7801796Bu, 3}, {0xD5B73992u, 3}, {0x92372543u, 1},
-    {0x4E6FC46Bu, 1}, {0xC3ED327Fu, 3}, {0xE163006Eu, 3}, {0xAF92DD46u, 3}, {0xB0472C8Eu, 3}, {0xEB184842u, 2}, {0x59CD7CA6u, 2},
-};
-std::vector<Ped> g_dance;
-std::vector<uint32_t> g_danceHash;  // each dancer's dance
-double g_danceNext = 0;
-void danceTick(double) {
-    if (g_now < g_danceNext) return;
-    g_danceNext = g_now + 1.0;
-    for (const Ped& p : pedsWide(60.f, 50)) {
-        if (!wild(p) || PED::IS_PED_DEAD_OR_DYING(p, TRUE) || PED::IS_PED_IN_ANY_VEHICLE(p, FALSE, FALSE, FALSE) || !PED::IS_PED_HUMAN(p)) continue;
-        if (std::find(g_dance.begin(), g_dance.end(), p) != g_dance.end()) continue;
-        const uint8_t who = PED::IS_PED_MALE(p) ? 1 : 2;
-        uint32_t pick = 0;
-        for (int t = 0; t < 12 && !pick; ++t) {
-            const DanceAnim& d = kDances[size_t(rnd()) % (sizeof kDances / sizeof *kDances)];
-            if (d.who & who) pick = d.hash;
-        }
-        if (!pick) continue;
-        TASK::CLEAR_PED_TASKS_IMMEDIATELY(p, FALSE, FALSE);
-        PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(p, TRUE);
-        PED::SET_PED_KEEP_TASK(p, TRUE);
-        TASK::TASK_START_SCENARIO_IN_PLACE_HASH(p, pick, -1, TRUE, 0, -1.0f, FALSE);
-        g_dance.push_back(p);
-        g_danceHash.push_back(pick);
-    }
-    for (size_t i = 0; i < g_dance.size() && i < g_danceHash.size(); ++i) {
-        const Ped& p = g_dance[i];
-        if (!exists(p) || PED::IS_PED_DEAD_OR_DYING(p, TRUE) || PED::IS_PED_IN_ANY_VEHICLE(p, FALSE, FALSE, FALSE)) continue;
-        if (PED::IS_PED_USING_ANY_SCENARIO(p, FALSE)) continue;
-        PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(p, TRUE);
-        TASK::TASK_START_SCENARIO_IN_PLACE_HASH(p, g_danceHash[i], -1, TRUE, 0, -1.0f, FALSE);
-    }
-}
-void danceStop() {
-    int still = 0;
-    for (const Ped& p : g_dance)
-        if (exists(p) && !PED::IS_PED_DEAD_OR_DYING(p, TRUE)) {
-            still += PED::IS_PED_USING_ANY_SCENARIO(p, FALSE) != FALSE;
-            PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(p, FALSE);
-            PED::SET_PED_KEEP_TASK(p, FALSE);
-            TASK::CLEAR_PED_TASKS(p, FALSE, FALSE);
-        }
-    char m[100];
-    snprintf(m, sizeof m, "chaos: Dance Party: %d people danced (%d still dancing at the end)", int(g_dance.size()), still);
-    logLine(m);
-    g_dance.clear();
-    g_danceHash.clear();
-}
-std::vector<Ped> g_flee;
-double g_fleeNext = 0;
-void fleeTick(double) {
-    PLAYER::SET_ALL_RANDOM_PEDS_FLEE_THIS_FRAME(self());
-    if (g_now < g_fleeNext) return;
-    g_fleeNext = g_now + 1.0;
-    const Ped me = self();
-    for (const Ped& p : pedsWide(150.f, 120)) {
-        if (!wild(p) || PED::IS_PED_DEAD_OR_DYING(p, TRUE)) continue;
-        if (std::find(g_flee.begin(), g_flee.end(), p) != g_flee.end()) continue;
-        TASK::TASK_FLEE_PED(p, me, 0, 0);
-        g_flee.push_back(p);
-    }
-}
-void fleeStop() {
-    for (const Ped& p : g_flee)
-        if (exists(p) && !PED::IS_PED_DEAD_OR_DYING(p, TRUE)) TASK::CLEAR_PED_TASKS(p, FALSE, FALSE);
-    char m[80];
-    snprintf(m, sizeof m, "chaos: Everyone Flees: %d people ran", int(g_flee.size()));
-    logLine(m);
-    g_flee.clear();
-}
-void frozenTick(double) {
-    if (g_now < g_frozen.next) return;
-    g_frozen.next = g_now + 0.5;
-    auto add = [](const Entity& e) {
-        if (std::find(g_frozen.list.begin(), g_frozen.list.end(), e) != g_frozen.list.end()) {
-            ENTITY::FREEZE_ENTITY_POSITION(e, TRUE);  // again, in case the game let go
-            return;
-        }
-        ENTITY::FREEZE_ENTITY_POSITION(e, TRUE);
-        g_frozen.list.push_back(e);
-        ++g_frozenCount;
-    };
-    // v0.12.4 ("greatly expand the radius on ... freeze peds"): 200 m (was 80), up to 150 people and 100 vehicles
-    for (const Ped& p : pedsWide(200.f, 150))
-        if (wild(p) && !PED::IS_PED_IN_ANY_VEHICLE(p, FALSE, FALSE, FALSE) && !PED::IS_PED_DEAD_OR_DYING(p, TRUE)) {
-            if (std::find(g_frozen.list.begin(), g_frozen.list.end(), Entity(p)) == g_frozen.list.end()) TASK::CLEAR_PED_TASKS_IMMEDIATELY(p, FALSE, FALSE);
-            add(p);
-        }
-    for (const Vehicle& v : vehiclesWide(200.f, 100)) {
-        if (!exists(v) || PED::IS_PED_IN_VEHICLE(self(), v, FALSE, FALSE, FALSE)) continue;
-        bool someone = false;
-        for (int seat = -1; seat < 3 && !someone; ++seat) someone = exists(VEHICLE::GET_PED_IN_VEHICLE_SEAT(v, seat));
-        if (someone) add(v);
-    }
-}
-// Peds Hands Up (V: PedsHandsUp)
-void handsUp() {
-    for (const Ped& p : nearbyPeds(50.f, 40))
-        if (wild(p) && PED::IS_PED_HUMAN(p) && !PED::IS_PED_IN_ANY_VEHICLE(p, FALSE, FALSE, FALSE)) TASK::TASK_HANDS_UP(p, 10000, self(), -1, 0);
-}
-// Obliterate Nearby Peds (V: PedsObliterateNearby): the 12 nearest blow up.
-void obliterate() {
-    int n = 0;
-    for (const Ped& p : nearbyPeds(45.f, 24)) {
-        if (!exists(p) || p == self() || (inVehicle() && PED::IS_PED_IN_VEHICLE(p, myVehicle(), FALSE, FALSE, FALSE))) continue;
-        FIRE::ADD_EXPLOSION(coords(p), 0, 1.0f, TRUE, FALSE, 0.4f);
-        if (++n >= 12) break;
-    }
-}
-// Everyone Out (V: PedsExitVeh): everyone in the vehicles around you gets out.
-void everyoneOut() {
-    for (const Vehicle& v : nearbyVehicles(80.f, 30))
-        for (int seat = -1; seat < 8; ++seat) {
-            const Ped p = VEHICLE::GET_PED_IN_VEHICLE_SEAT(v, seat);
-            if (exists(p) && p != self() && PED::IS_PED_HUMAN(p)) TASK::TASK_LEAVE_ANY_VEHICLE(p, 0, 0);
-        }
-}
-// Vehicles: Kill Engine (V: VehsKillEngine), Repair All (VehsRepairAll), Pop Traffic Tires (VehsPopTires), 30 MPH
-// Limit (Vehs30mphLimit; SET_ENTITY_MAX_SPEED, put back with a limit no car reaches), Full Acceleration (VehsFullAccel),
-// Lock All Vehicles (VehsLockAll), Beyblade (VehsBeyblade), Jumpy Traffic (VehsJumpy), Doors Fall Off (VehsBreakDoors).
-void killEngine() {
-    const Vehicle v = myVehicle();
-    if (!exists(v)) return;
-    VEHICLE::SET_VEHICLE_ENGINE_HEALTH(v, 0.f);
-    VEHICLE::SET_VEHICLE_ENGINE_ON(v, FALSE, TRUE, FALSE);
-}
-void repairAll() {
-    std::vector<Vehicle> list = nearbyVehicles(80.f, 40);
-    if (inVehicle()) list.push_back(myVehicle());
-    for (const Vehicle& v : list)
-        if (exists(v)) VEHICLE::SET_VEHICLE_FIXED(v);
-}
-double g_popNext = 0;
-void popTraffic() {
-    std::vector<Vehicle> list = vehiclesWide(120.f, 60);
-    if (inVehicle()) list.push_back(myVehicle());
-    for (const Vehicle& v : list)
-        if (exists(v))
-            for (int w : {0, 1, 2, 3, 4, 5}) VEHICLE::SET_VEHICLE_TYRE_BURST(v, w, TRUE, 1000.f);
-}
-void popTick(double) {
-    if (g_now < g_popNext) return;
-    g_popNext = g_now + 1.0;
-    popTraffic();
-}
-constexpr float kMph30 = 13.41f;
-void limitTick(double) {
-    if (g_now < g_limited.next) return;
-    g_limited.next = g_now + 0.25;
-    std::vector<Vehicle> list = nearbyVehicles(100.f, 48);
-    if (inVehicle()) list.push_back(myVehicle());
-    for (const Vehicle& v : list) {
-        if (!exists(v)) continue;
-        ENTITY::SET_ENTITY_MAX_SPEED(v, kMph30);
-        if (std::find(g_limited.list.begin(), g_limited.list.end(), v) == g_limited.list.end()) g_limited.list.push_back(v);
-    }
-}
-void limitStop() { releaseAll(g_limited, [](const Entity& v) { ENTITY::SET_ENTITY_MAX_SPEED(v, 1000.f); }); }
-void fullAccelTick(double dt) {
-    const Vehicle v = myVehicle();
-    if (!exists(v) || ENTITY::IS_ENTITY_IN_AIR(v)) return;
-    const float sp = ENTITY::GET_ENTITY_SPEED(v);
-    if (sp < 70.f) VEHICLE::SET_VEHICLE_FORWARD_SPEED(v, std::min(70.f, sp + float(dt) * 14.f), FALSE);
-}
-void lockAllTick(double) {
-    if (g_now < g_locked.next) return;
-    g_locked.next = g_now + 0.5;
-    for (const Vehicle& v : nearbyVehicles(80.f, 40)) {
-        if (!wild(v) || std::find(g_locked.list.begin(), g_locked.list.end(), v) != g_locked.list.end()) continue;
-        VEHICLE::SET_VEHICLE_DOORS_LOCKED(v, 2);
-        g_locked.list.push_back(v);
-    }
-}
-double g_hopNext = 0;
-void jumpyTick(double) {
-    if (g_now < g_hopNext) return;
-    g_hopNext = g_now + 1.2;
-    std::vector<Vehicle> list = nearbyVehicles(70.f, 30);
-    if (inVehicle()) list.push_back(myVehicle());
-    for (const Vehicle& v : list)
-        if (exists(v) && !ENTITY::IS_ENTITY_IN_AIR(v)) push(v, 0.f, 0.f, 7.f);
-}
 std::vector<Vehicle> vehiclesWide(float radius, size_t max) {
     std::vector<Vehicle> list = nearbyVehicles(radius, int(max));
     const Ped me = self();
@@ -4640,16 +4015,6 @@ std::vector<Ped> pedsWide(float radius, size_t max) {
     const size_t firstLot = list.size();
     for (size_t k = 0; k < firstLot && k < 64 && list.size() < max; k += 4) pedsKnownTo(list[k], c, radius, int(max), list);
     return list;
-}
-std::vector<Vehicle> g_spinning;
-double g_spinNext = 0;
-void beybladeTick(double) {
-    if (g_now >= g_spinNext) {
-        g_spinNext = g_now + 0.5;
-        g_spinning = vehiclesWide(400.f, 150);  // v0.13.0 ("increase the beyblade radius"): 400 m (was 200)
-    }
-    for (const Vehicle& v : g_spinning)
-        if (exists(v) && !PED::IS_PED_IN_VEHICLE(self(), v, FALSE, FALSE, FALSE)) ENTITY::SET_ENTITY_ANGULAR_VELOCITY(v, vec(0.f, 0.f, 8.f));
 }
 #include "diag.inc"
 constexpr uint32_t kHeadCtl = 0x0B8484E2;
@@ -4766,11 +4131,6 @@ void jumpyPropsTick(double) {
     for (const Entity& e : propsNear(40.f, 60))
         if (exists(e) && !ENTITY::IS_ENTITY_IN_AIR(e)) push(e, 0.f, 0.f, 6.f);
 }
-void doorsOff() {
-    const Vehicle v = myVehicle();
-    if (!exists(v)) return;
-    for (int d = 0; d < 6; ++d) VEHICLE::SET_VEHICLE_DOOR_BROKEN(v, d, FALSE);
-}
 // Player: Pacifist (V: PlayerPacifist) and No Sprint or Jump (PlayerNoSprintJump), by disabling those controls every
 // frame as Take a Piss does; Ragdoll (PlayerRagdoll); Never Wanted / Most Wanted (PlayerWantedController); Superhot
 // (TimeSuperhot: the game crawls while you stand still); Drunk (PlayerDrunk: the game's own drunkenness);
@@ -4779,93 +4139,6 @@ void blockControls(const char* const* names, size_t n, std::vector<Hash>& cache)
     if (cache.empty())
         for (size_t i = 0; i < n; ++i) cache.push_back(joaat(names[i]));
     for (Hash h : cache) PAD::DISABLE_CONTROL_ACTION(0, h, TRUE);
-}
-const char* const kPacifist[] = {"INPUT_ATTACK", "INPUT_ATTACK2", "INPUT_AIM", "INPUT_MELEE_ATTACK_LIGHT", "INPUT_MELEE_ATTACK_HEAVY",
-    "INPUT_MELEE_ATTACK_ALTERNATE", "INPUT_VEH_ATTACK", "INPUT_VEH_ATTACK2", "INPUT_VEH_AIM", "INPUT_VEH_PASSENGER_ATTACK",
-    "INPUT_VEH_PASSENGER_AIM", "INPUT_VEH_FLY_ATTACK", "INPUT_VEH_FLY_ATTACK2", "INPUT_DETONATE"};
-const char* const kNoSprintJump[] = {"INPUT_SPRINT", "INPUT_JUMP", "INPUT_DIVE"};
-struct Pacifist { std::vector<std::pair<Ped, bool>> seen; double next = 0, burnAt = 0; bool fired = false, done = false; } g_pac;
-bool hurtByMe(const Ped& p) {
-    const Ped me = self();
-    const Vehicle mv = myVehicle();
-    return ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(p, me, TRUE, TRUE) ||
-           (exists(mv) && ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(p, mv, TRUE, TRUE));
-}
-void pacifistStart() { g_pac = Pacifist{}; }
-void pacifistTick(double) {
-    const Ped me = self();
-    if (!exists(me)) return;
-    if (g_pac.done) return;
-    if (g_pac.fired) {
-        if (PED::IS_PED_DEAD_OR_DYING(me, TRUE)) { g_pac.done = true; FIRE::STOP_ENTITY_FIRE(me, FALSE, FALSE); return; }
-        if (!FIRE::IS_ENTITY_ON_FIRE(me)) FIRE::START_ENTITY_FIRE(me, 0.f, 0, 0);
-        if (g_now - g_pac.burnAt > 2.5) {
-            if (!g_godOn) ENTITY::SET_ENTITY_INVINCIBLE(me, FALSE);
-            ENTITY::SET_ENTITY_HEALTH(me, 0, Entity{}, FALSE, FALSE);
-            g_pac.done = true;
-            logLine("chaos: Pacifist: killed you once; over for this run");
-        }
-        return;
-    }
-    if (g_now < g_pac.next) return;
-    g_pac.next = g_now + 0.2;
-    for (const Ped& p : nearbyPeds(80.f, 48)) {
-        if (p == me || !exists(p)) continue;
-        auto it = std::find_if(g_pac.seen.begin(), g_pac.seen.end(), [&p](const std::pair<Ped, bool>& x) { return x.first == p; });
-        const bool hurt = hurtByMe(p);
-        if (it == g_pac.seen.end()) { g_pac.seen.push_back({p, hurt}); continue; }
-        if (!hurt || it->second) continue;
-        g_pac.fired = true;
-        g_pac.burnAt = g_now;
-        FIRE::START_ENTITY_FIRE(me, 0.f, 0, 0);
-        notify("Pacifist! You hurt someone...");
-        logLine(PED::IS_PED_HUMAN(p) ? "chaos: Pacifist: you hurt someone: you burn" : "chaos: Pacifist: you hurt an animal: you burn");
-        return;
-    }
-}
-void noSprintTick(double) { static std::vector<Hash> c; blockControls(kNoSprintJump, sizeof kNoSprintJump / sizeof *kNoSprintJump, c); }
-float g_hotScale = 1.f;
-void superhotTick(double dt) {
-    const float want = ENTITY::GET_ENTITY_SPEED(mover()) > 1.0f ? 1.f : 0.2f;
-    g_hotScale += (want - g_hotScale) * std::min(1.f, float(dt) * 6.f);
-    MISC::SET_TIME_SCALE(g_hotScale);
-}
-void hopIn() {
-    const Vehicle mine = myVehicle();
-    Vehicle v;
-    for (const Vehicle& c : nearbyVehicles(80.f, 8))
-        if (c != mine && exists(c) && !ENTITY::IS_ENTITY_DEAD(c)) { v = c; break; }
-    if (!v.valid()) { logLine("chaos: Teleport Into Nearby Vehicle: no other vehicle near"); return; }
-    int seat = -1;
-    if (!VEHICLE::IS_VEHICLE_SEAT_FREE(v, -1)) {
-        seat = -2;
-        const int n = VEHICLE::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(v);
-        for (int k = 0; k < n && seat == -2; ++k)
-            if (VEHICLE::IS_VEHICLE_SEAT_FREE(v, k)) seat = k;
-        if (seat == -2) {  // full: the driver goes
-            const Ped d = VEHICLE::GET_PED_IN_VEHICLE_SEAT(v, -1);
-            if (exists(d)) TASK::CLEAR_PED_TASKS_IMMEDIATELY(d, FALSE, FALSE);
-            seat = -1;
-        }
-    }
-    PED::SET_PED_INTO_VEHICLE(self(), v, seat);
-}
-void musicalChairs() {
-    const Vehicle v = myVehicle();
-    if (!exists(v)) return;
-    std::vector<int> free;
-    const int n = VEHICLE::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(v);
-    for (int k = -1; k < n; ++k)
-        if (VEHICLE::IS_VEHICLE_SEAT_FREE(v, k)) free.push_back(k);
-    if (!free.empty()) PED::SET_PED_INTO_VEHICLE(self(), v, free[size_t(rnd()) % free.size()]);
-}
-bool seatsFree() {
-    const Vehicle v = myVehicle();
-    if (!exists(v)) return false;
-    const int n = VEHICLE::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(v);
-    for (int k = -1; k < n; ++k)
-        if (VEHICLE::IS_VEHICLE_SEAT_FREE(v, k)) return true;
-    return false;
 }
 
 constexpr double kKickSpin = 1.1;
@@ -5206,55 +4479,6 @@ bool giveRandomGun(const Ped& p) {
     return giveWeapon(p, pool[size_t(rnd()) % pool.size()]);
 }
 
-std::vector<uint32_t> g_riotPool;
-const std::vector<uint32_t>& riotPool() {
-    if (!g_riotPool.empty()) return g_riotPool;
-    const Hash groups[] = {joaat("GROUP_PISTOL"), joaat("GROUP_REVOLVER"), joaat("GROUP_SMG"), joaat("GROUP_RIFLE"),
-                           joaat("GROUP_SHOTGUN"), joaat("GROUP_SNIPER"), joaat("GROUP_HEAVY")};
-    int byGroup[7] = {};
-    for (const WeaponRow& w : kWeaponRows) {
-        if (!WEAPON::IS_WEAPON_VALID(w.hash)) continue;
-        const Hash g = WEAPON::GET_WEAPONTYPE_GROUP(w.hash);
-        for (int i = 0; i < 7; ++i)
-            if (g == groups[i]) { g_riotPool.push_back(w.hash); ++byGroup[i]; }
-    }
-    for (uint32_t extra : {0x7115D13Au, 0x9A605B86u, 0x1FEF3CBDu})
-        if (std::find(g_riotPool.begin(), g_riotPool.end(), extra) == g_riotPool.end()) g_riotPool.push_back(extra);
-    char m[220];
-    snprintf(m, sizeof m, "chaos: Peds Riot weapons: %zu (pistols %d, revolvers %d, SMGs %d, assault rifles %d, shotguns %d, snipers %d, "
-             "heavy %d, + GLR40, Boomer, H-AT)", g_riotPool.size(), byGroup[0], byGroup[1], byGroup[2], byGroup[3], byGroup[4], byGroup[5], byGroup[6]);
-    logLine(m);
-    return g_riotPool;
-}
-void KEROSENE_CALL riotArmJob(void*) {
-    struct Done { ~Done() { g_riotArmBusy = false; } } done;
-    const std::vector<uint32_t>& pool = riotPool();
-    int given = 0, tried = 0;
-    while (!g_riotQueue.empty() && tried < 6) {
-        const Ped p = g_riotQueue.front();
-        g_riotQueue.erase(g_riotQueue.begin());
-        if (!exists(p) || PED::IS_PED_DEAD_OR_DYING(p, TRUE)) continue;
-        if (std::find(g_riotArmed.begin(), g_riotArmed.end(), p) != g_riotArmed.end()) continue;
-        ++tried;
-        if (giveWeapon(p, pool[size_t(rnd()) % pool.size()])) {
-            ++given;
-            g_riotArmed.push_back(p);
-        }
-        WAIT(0);
-    }
-    static int total = 0;
-    if ((total += given) && given) {
-        char m[100];
-        snprintf(m, sizeof m, "chaos: Peds Riot: %d of %d armed (%d so far)", given, tried, total);
-        logLine(m);
-    }
-}
-void riotArmPost() {
-    if (g_riotArmBusy || g_riotQueue.empty() || getGameVersion() != inv::kBuild) return;
-    g_riotArmBusy = true;
-    if (!postJob(riotArmJob, nullptr)) g_riotArmBusy = false;
-}
-
 // ---- Grenade Launchers For Everyone (v0.10.31): you and up to 30 people within 60 m get a grenade launcher in their hands
 // (the game's Compact Grenade Launcher, else its Rotary one), with full ammo. Instant; worker fiber.
 bool g_glBusy = false;
@@ -5475,467 +4699,12 @@ void hostileStart(bool tanks) {
     if (!postJob(tanks ? tanksJob : policeJob, nullptr)) g_hostileBusy = false;
 }
 
-// ---- Traffic Magnet (v0.10.29: "NPC traffic tries to drive into the player"): every NPC driver within 150 m is told to
-// ram you (TASK_VEHICLE_MISSION_PED_TARGET, mission 2: ram, as in GTA V), again every 3 s, and every one of those
-// vehicles is pulled your way a little four times a second so they really come. Drivers are let go at the end.
-std::vector<Vehicle> g_magnet;
-double g_magnetTask = 0, g_magnetPull = 0;
-void magnetTick(double) {
-    const Ped me = self();
-    const Vector3 c = coords(me);
-    if (g_now >= g_magnetTask) {
-        g_magnetTask = g_now + 3.0;
-        g_magnet = vehiclesWide(150.f, 40);
-        for (const Vehicle& v : g_magnet) {
-            const Ped d = VEHICLE::GET_PED_IN_VEHICLE_SEAT(v, -1);
-            if (!exists(d) || d == me || !wild(d)) continue;
-            PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(d, TRUE);
-            TASK::TASK_VEHICLE_MISSION_PED_TARGET(d, v, me, 2, 40.f, 786468u, 0.f, 0.f, TRUE);
-        }
-    }
-    if (g_now < g_magnetPull) return;
-    g_magnetPull = g_now + 0.25;
-    for (const Vehicle& v : g_magnet) {
-        if (!exists(v) || PED::IS_PED_IN_VEHICLE(me, v, FALSE, FALSE, FALSE)) continue;
-        const Vector3 p = coords(v);
-        const float dx = c.x - p.x, dy = c.y - p.y, l = std::sqrt(dx * dx + dy * dy);
-        if (l < 3.f) continue;
-        push(v, dx / l * 1.2f, dy / l * 1.2f, 0.f);
-    }
-}
-void magnetStop() {
-    for (const Vehicle& v : g_magnet) {
-        if (!exists(v)) continue;
-        const Ped d = VEHICLE::GET_PED_IN_VEHICLE_SEAT(v, -1);
-        if (exists(d) && d != self() && wild(d)) {
-            PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(d, FALSE);
-            TASK::CLEAR_PED_TASKS(d, FALSE, FALSE);
-        }
-    }
-    g_magnet.clear();
-}
-
-// ---- Surprise Passengers (v0.10.29: "teleport random peds into current vehicle"): people on foot near you fill your
-// vehicle's free seats.
-struct Rider { Ped p; Vehicle v; int seat; };
-std::vector<Rider> g_riders;
-void passengers() {
-    const Vehicle v = myVehicle();
-    if (!exists(v)) return;
-    const int seats = VEHICLE::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(v);
-    int free = 0;
-    for (int seat = 0; seat < seats; ++seat) free += VEHICLE::IS_VEHICLE_SEAT_FREE(v, seat) ? 1 : 0;
-    std::vector<Ped> pool;
-    for (const Ped& p : pedsWide(150.f, 60))
-        if (wild(p) && PED::IS_PED_HUMAN(p) && !PED::IS_PED_DEAD_OR_DYING(p, TRUE) && !PED::IS_PED_IN_ANY_VEHICLE(p, FALSE, FALSE, FALSE) && !isGuard(p))
-            pool.push_back(p);
-    int n = 0;
-    for (int seat = 0; seat < seats && !pool.empty(); ++seat) {
-        if (!VEHICLE::IS_VEHICLE_SEAT_FREE(v, seat)) continue;
-        const size_t k = size_t(rnd()) % pool.size();
-        const Ped r = pool[k];
-        PED::SET_PED_INTO_VEHICLE(r, v, seat);
-        PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(r, TRUE);
-        PED::SET_PED_FLEE_ATTRIBUTES(r, 0, FALSE);
-        PED::SET_PED_COMBAT_ATTRIBUTES(r, CB_LEAVE_VEHICLES, FALSE);
-        PED::SET_PED_KEEP_TASK(r, TRUE);
-        g_riders.push_back({r, v, seat});
-        pool.erase(pool.begin() + long(k));
-        ++n;
-    }
-    char m[80];
-    snprintf(m, sizeof m, "chaos: Surprise Passengers: %d seated (of %d free seats)", n, free);
-    logLine(m);
-}
-// Every frame: riders stay in their seats while you're in the vehicle; once you're out of it they're let go.
-void ridersTick() {
-    if (g_riders.empty()) return;
-    static double next = 0;
-    if (g_now < next) return;
-    next = g_now + 0.5;
-    const Ped me = self();
-    for (size_t i = 0; i < g_riders.size();) {
-        Rider& r = g_riders[i];
-        bool done = !exists(r.p) || !exists(r.v) || PED::IS_PED_DEAD_OR_DYING(r.p, TRUE);
-        if (!done && !PED::IS_PED_IN_VEHICLE(me, r.v, FALSE, FALSE, FALSE)) {
-            PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(r.p, FALSE);
-            PED::SET_PED_KEEP_TASK(r.p, FALSE);
-            TASK::CLEAR_PED_TASKS(r.p, FALSE, FALSE);
-            done = true;
-        } else if (!done && !PED::IS_PED_IN_VEHICLE(r.p, r.v, FALSE, FALSE, FALSE) && VEHICLE::IS_VEHICLE_SEAT_FREE(r.v, r.seat)) {
-            PED::SET_PED_INTO_VEHICLE(r.p, r.v, r.seat);  // got out: back in
-        }
-        if (done) {
-            g_riders[i] = g_riders.back();
-            g_riders.pop_back();
-        } else ++i;
-    }
-}
-bool passengersOk() {
-    const Vehicle v = myVehicle();
-    if (!inVehicle()) return false;
-    for (int seat = 0; seat < VEHICLE::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(v); ++seat)
-        if (VEHICLE::IS_VEHICLE_SEAT_FREE(v, seat)) return true;
-    return false;
-}
-
-// ---- Teleporter Malfunction (Short) and Teleport a Few Meters (v0.10.29). A spot at a random angle and distance from
-// you, on the ground the game reports there (asked from a little above your height, so a roof high over you isn't it);
-// no ground answer, or one far above or below you: another spot, up to 6 tries. Your vehicle comes with you.
-bool hopTo(float minR, float maxR) {
-    const bool car = inVehicle();
-    const Entity e = car ? Entity(myVehicle()) : Entity(self());
-    if (!exists(e)) return false;
-    const Vector3 c = coords(e);
-    for (int tries = 0; tries < 6; ++tries) {
-        const float a = frand(0.f, 6.2832f), r = frand(minR, maxR);
-        const Vector3 at = vec(c.x + std::cos(a) * r, c.y + std::sin(a) * r, c.z + std::max(3.f, r * 0.5f));
-        alignas(16) float found[4] = {}, normal[4] = {};
-        if (!MISC::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD(at, reinterpret_cast<Any>(found), reinterpret_cast<Any>(normal)) || !std::isfinite(found[0]))
-            continue;
-        if (std::fabs(found[0] - c.z) > 25.f) continue;
-        const float lift = car ? modelBase(vh::invoke<uint64_t>(kGetEntityModel, e)) + 0.3f : 1.0f;
-        ENTITY::SET_ENTITY_COORDS_NO_OFFSET(e, vec(at.x, at.y, found[0] + lift), FALSE, FALSE, FALSE, -1.0f);
-        return true;
-    }
-    return false;
-}
-double g_malfNext = 0;
-void malfunctionTick(double) {
-    if (g_now < g_malfNext || g_tpBusy) return;
-    g_malfNext = g_now + frand(1.5f, 3.5f);
-    hopTo(15.f, 70.f);
-}
-
 void reinvokeStart();
 void noChaosStart();
 void voteCancel();  // Re-Invoke Recent Effects, below startEffect
-const Effect kBuiltIn[] = {
-    // ---- Player ----
-    {"Yeet", "You're thrown about 30 m into the air as a ragdoll (in a vehicle, it is). You land safely.", "Player", L_INSTANT, G_NONE, nullptr,
-     [] { yeet(false); }, nullptr, nullptr},
-    {"Sideways Yeet", "You're flung about 30 m to one side as a ragdoll (in a vehicle, it is). You land safely.", "Player", L_INSTANT, G_NONE,
-     nullptr, [] { yeet(true); }, nullptr, nullptr},
-    {"Invisible", "You can't be seen.", "Player", L_LONG, G_PLAYER_VIS, nullptr,
-     [] { ENTITY::SET_ENTITY_VISIBLE(self(), FALSE); }, nullptr, [] { ENTITY::SET_ENTITY_VISIBLE(self(), TRUE); }},
-    {"God Mode", "Nothing hurts you for a while.", "Player", L_SHORT, G_PLAYER_GOD, nullptr,
-     [] { g_godOn = true; ENTITY::SET_ENTITY_INVINCIBLE(self(), TRUE); }, nullptr,
-     [] {
-         g_godOn = false;
-         if (g_safeFrom < 0) ENTITY::SET_ENTITY_INVINCIBLE(self(), FALSE);  // mid-air: the safe landing gives it back
-     }},
-    {"Full Heal", "Health back to full.", "Player", L_INSTANT, G_NONE, nullptr,
-     [] { const Ped p = self(); ENTITY::SET_ENTITY_HEALTH(p, ENTITY::GET_ENTITY_MAX_HEALTH(p, FALSE), Entity{}, FALSE, FALSE); },
-     nullptr, nullptr},
-    // Was "One Hit Wonder" (health to a fifth) up to v0.10.1.
-    {"1HP", "Your health drops to 1: the next hit takes you down.", "Player", L_INSTANT, G_NONE, nullptr,
-     [] { ENTITY::SET_ENTITY_HEALTH(self(), 1, Entity{}, FALSE, FALSE); },
-     nullptr, nullptr},
-    {"Wanted: +2 Stars", "The police take an interest.", "Player", L_INSTANT, G_NONE, nullptr,
-     [] {
-         const Ped p = self();
-         const int target = std::min(5, PLAYER::GET_PLAYER_WANTED_LEVEL(p) + 2);
-         PLAYER::CLEAR_PLAYER_WANTED_LEVEL(p);  // VI_RAISE only raises (Kerosene player.cpp setWanted)
-         PLAYER::VI_RAISE_PLAYER_WANTED_LEVEL(p, target);
-     },
-     nullptr, nullptr},
-    {"Animal Planet", "You become a random animal (a water one if you're swimming) until it runs out, then yourself again. "
-     "In a vehicle you land on its roof.", "Player", L_LONG, G_MORPH, morphOk, [] { morphStart(false); }, nullptr, morphStop},
-    {"Suspect Is a Furry", "You put on a fursuit head, and the police want you: +3 stars. Off again when it runs out (the stars "
-     "stay).", "Player", L_LONG, G_MORPH, furryOk, furryStart, nullptr, furryStop},
-    {"Who Am I?", "You wear a random stranger's look until it runs out: a man's as Jason, a woman's as Lucia. You're still "
-     "you to the game (missions, phone, shops), and your own look comes back at the end.",
-     "Player", L_LONG, G_MORPH, whoOk, whoStart, nullptr, whoStop},
-    {"First Person", "The camera goes into first person until it runs out.", "Player", L_SHORT, G_CAMERA,
-     fp::ok, [] {}, fp::tick, fp::stop},
-
-    // ---- Vehicles ----
-    {"Turbo Boost", "Your vehicle shoots forward.", "Vehicles", L_INSTANT, G_NONE, needVehicle,
-     [] { VEHICLE::SET_VEHICLE_FORWARD_SPEED(myVehicle(), 55.f, FALSE); }, nullptr, nullptr},
-    {"Flat Tire", "One of your vehicle's tires blows out down to the rim.", "Vehicles", L_INSTANT, G_NONE, needVehicle, flatTire,
-     nullptr, nullptr},
-    {"Flip Vehicle", "Your vehicle flips upside down, still going (already upside down, it's turned back over).", "Vehicles",
-     L_INSTANT, G_NONE, needVehicle, flipVehicle, nullptr, nullptr},
-    {"Random Vehicle", "The car you're in turns into a random other vehicle (any but trailers and trains) in a random version, as "
-     "Kerosene's Vehicle Spawner swaps cars: you, your passengers and your speed carry over, and it starts without a key. On foot you "
-     "get one where you are, and keep going in it.", "Vehicles", L_INSTANT, G_NONE,
-     [] { return !g_swapBusy && !g_removeBusy && (inVehicle() || onFootSwapOk()); }, swapStart, nullptr, nullptr},
-    {"Remove Current Vehicle", "Your vehicle vanishes and you fly on at its speed. You land safely.", "Vehicles", L_INSTANT, G_EJECT,
-     removeOk, removeStart, nullptr, nullptr},
-    {"Running on Fumes", "Your vehicle's tank drops to 5%.", "Vehicles", L_INSTANT, G_NONE, fumesOk, fumesStart, nullptr, nullptr},
-    {"Boomazoom", "Your ride becomes a Boomazoom mobility scooter, as Replace Vehicle swaps it. On foot you get one wherever "
-     "you are: walking, swimming, falling or flying through the air (you keep going, on the scooter).", "Vehicles", L_INSTANT, G_NONE, boomOk, boomStart, nullptr, nullptr},
-    {"Ejector Seat", "Out of your vehicle and straight up. You land safely.", "Vehicles", L_INSTANT, G_EJECT, needVehicle, ejectStart,
-     nullptr, nullptr},
-    {"Locked In", "You can't get out of your vehicle until it runs out: the doors lock and you're put back in if you leave.",
-     "Vehicles", L_SHORT, G_EJECT, needVehicle, lockStart, lockTick, lockStop},
-    {"Big Head Mode", "Your head grows to cartoon size.", "Player", L_LONG, G_HEAD, bigHeadOk, bigHeadStart, bigHeadTick, bigHeadStop},
-    {"Small Head Mode", "Your head shrinks to a tiny pea.", "Player", L_LONG, G_HEAD, bigHeadOk, [] { headStart(HEAD_SMALL); }, bigHeadTick,
-     bigHeadStop},
-    {"Random Outfit", "You're dressed in a random outfit from the game's clothes: top, legs and shoes, maybe a jacket, hat or glasses.",
-     "Player", L_INSTANT, G_NONE, outfitOk, outfitStart, nullptr, nullptr},
-    {"Little Fella", "You shrink to half your size.", "Player", L_LONG, G_SIZE, sizeOk, [] { sizeStart(0.5f); }, sizeTick, sizeStop},
-    {"Huge Player", "You grow to twice your size.", "Player", L_LONG, G_SIZE, sizeOk, [] { sizeStart(2.0f); }, sizeTick, sizeStop},
-    {"Take a Piss", "You stop right where you are and take a leak. You can't move until you're done.", "Player", L_INSTANT, G_EJECT,
-     [] { return !g_pee.on && exists(self()) && !PED::IS_PED_DEAD_OR_DYING(self(), TRUE); }, peeStart, nullptr, peeStop},
-    {"Detonate Current Vehicle", "Your vehicle beeps for 5 seconds, faster and faster, then blows up. Get out!", "Vehicles", L_INSTANT,
-     G_NONE, [] { return inVehicle() && !g_bomb.on; }, bombStart, nullptr, nullptr},
-    {"Vehicles Explode on Impact", "Any vehicle near you that crashes blows up, yours too.", "Vehicles", L_SHORT, G_NONE, nullptr,
-     [] { g_moving.clear(); }, impactTick, impactStop},
-    {"Lifted Traffic", "Every vehicle around you is lifted: ride height 50 front and rear, NVSpeed Off-Road Tires and Race Prep "
-     "25 wheels. Their own parts come back after.", "Vehicles", L_LONG, G_NONE, liftOk, liftStart, liftTick, liftStop},
-    {"Invisible Wall", "An invisible wall pops up right in front of you. Watch out.", "Props", L_INSTANT, G_NONE,
-     [] { return !g_wall.busy; }, wallStart, nullptr, nullptr},
-    {"Random Upgrade Current Vehicle", "Your vehicle gets random parts from the ones it takes: body kit, rims, tires, paint, livery, "
-     "lights, tint, engine...", "Vehicles", L_INSTANT, G_NONE, [] { return inVehicle() && upgradeOk(); }, upgradeMine, nullptr, nullptr},
-    {"Random Upgrade Traffic", "Every vehicle within 200 m, and every one you come near, gets random parts: body kit, rims, tires, "
-     "paint, livery...", "Vehicles", L_SHORT, G_NONE, [] { return needNearby() && upgradeOk(); }, upgradeTrafficStart, upgradeTrafficTick,
-     upgradeTrafficStop},
-    // v0.10.29 ("increase radius for exploding traffic so all NPC cars nearby explode"): every vehicle within 150 m (up to
-    // 80, the wide scan Beyblade uses), not yours, none closer than 6 m.
-    {"Exploding Traffic", "Every vehicle around you blows up.", "Vehicles", L_INSTANT, G_NONE, needNearby,
-     [] {
-         int n = 0;
-         for (const Vehicle& v : vehiclesWide(150.f, 80)) {
-             if (dist(coords(v), coords(self())) < 6.f || ENTITY::IS_ENTITY_DEAD(v) || PED::IS_PED_IN_VEHICLE(self(), v, FALSE, FALSE, FALSE)) continue;
-             VEHICLE::EXPLODE_VEHICLE(v, TRUE, FALSE, Entity{});
-             ++n;
-         }
-         char m[80];
-         snprintf(m, sizeof m, "chaos: Exploding Traffic: %d vehicles", n);
-         logLine(m);
-     },
-     nullptr, nullptr},
-    {"Launch Traffic", "Every vehicle around you is thrown high into the sky, and every one you come near after.", "Vehicles", L_SHORT,
-     G_NONE, needNearby, [] { g_launched.clear(); g_launchNext = 0; g_launchCount = 0; }, launchTick,
-     [] {
-         char m[80];
-         snprintf(m, sizeof m, "chaos: Launch Traffic over: %d launches", g_launchCount);
-         logLine(m);
-         g_launched.clear();
-     }},
-    {"Vehicle Rain", "Vehicles of every kind fall from the sky around you, each in a random version (police, taxi, liveries...).", "Vehicles", L_SHORT, G_NONE, nullptr, [] { rainStart(g_carRain); },
-     [](double) { rainTick(g_carRain); }, [] { rainStop(g_carRain); }},
-
-    // ---- Peds ----
-    {"Everyone Hates You", "Everyone nearby comes at you with their fists.", "Peds", L_LONG, G_PEDS, needNearby,
-     [] { g_turnAll = true; g_turnNext = 0; }, [](double) { turnTick(); }, turnStop},
-    {"Peds Riot", "Every NPC within about 120 m gets a random set of weapons and fights the nearest other one, and you.", "Peds", L_LONG, G_PEDS, needNearby,
-     [] { g_turnAll = false; g_turnNext = 0; }, [](double) { turnTick(); }, turnStop},
-    // v0.10.14: was Hot Feet (a few on foot); now anyone, drivers and passengers too
-    {"Ignite Peds", "People around you catch fire, drivers too.", "Peds", L_INSTANT, G_NONE, needNearby,
-     [] {
-         // v0.13.0 ("buff the radius on ignite peds"): 120 m (was 50-60), up to 60 people (was 14)
-         std::vector<Ped> list;
-         for (const Vehicle& v : vehiclesWide(120.f, 50)) {  // the drivers (the nearby list may leave them out)
-             const Ped d = VEHICLE::GET_PED_IN_VEHICLE_SEAT(v, -1);
-             if (exists(d) && d != self() && !PED::IS_PED_A_PLAYER(d)) list.push_back(d);
-         }
-         for (const Ped& p : pedsWide(120.f, 80))
-             if (p != self() && std::find(list.begin(), list.end(), p) == list.end()) list.push_back(p);
-         int n = 0;
-         for (const Ped& p : list) {
-             if (PED::IS_PED_DEAD_OR_DYING(p, TRUE)) continue;
-             FIRE::START_ENTITY_FIRE(p, 0.f, 0, 0);
-             if (++n >= 60) break;
-         }
-         char m[64];
-         snprintf(m, sizeof m, "chaos: Ignite Peds: %d set alight", n);
-         logLine(m);
-     },
-     nullptr, nullptr},
-    {"Teleport to Leonida State Prison", "You're taken to Leonida State Prison.", "Teleport", L_INSTANT, G_NONE, tpOk, [] { tpStart(0); }, nullptr, nullptr},
-    {"Teleport to Mile Zero Air Station", "You're taken to Mile Zero Air Station.", "Teleport", L_INSTANT, G_NONE, tpOk, [] { tpStart(1); }, nullptr, nullptr},
-    {"Teleport to Wild Hog Point", "You're taken to Wild Hog Point.", "Teleport", L_INSTANT, G_NONE, tpOk, [] { tpStart(2); }, nullptr, nullptr},
-    {"Teleport to Buckskin Swamp", "You're dropped in Buckskin Swamp. Mind the gators.", "Teleport", L_INSTANT, G_NONE, tpOk, [] { tpStart(3); }, nullptr, nullptr},
-    {"Teleport to Dawson Dam", "You're taken to Dawson Dam.", "Teleport", L_INSTANT, G_NONE, tpOk, [] { tpStart(4); }, nullptr, nullptr},
-    {"Teleport to Allied Crystal Stadium", "You're taken to Allied Crystal Stadium.", "Teleport", L_INSTANT, G_NONE, tpOk, [] { tpStart(5); }, nullptr, nullptr},
-    {"Teleport to Tortoise Head Power Station", "You're taken to Tortoise Head Power Station.", "Teleport", L_INSTANT, G_NONE, tpOk, [] { tpStart(6); }, nullptr, nullptr},
-    {"Teleport to the Lighthouse", "You're taken to the lighthouse in Lummox County.", "Teleport", L_INSTANT, G_NONE, tpOk, [] { tpStart(7); }, nullptr, nullptr},
-    {"Teleport to the Quarry", "You're taken to the quarry.", "Teleport", L_INSTANT, G_NONE,
-     [] { return tpOk() && g_quarry.set; }, [] { tpStart(kQuarry); }, nullptr, nullptr},
-    {"Teleport to Waypoint", "You're taken to the waypoint on your map.", "Teleport", L_INSTANT, G_NONE,
-     [] { return tpOk() && waypointSet(); },
-     [] {
-         g_wpAt = MAP::_GET_WAYPOINT_COORDS();
-         tpStart(kWaypoint);
-     },
-     nullptr, nullptr},
-    {"Fake Teleport", "Shows as a real teleport and takes you there; a few seconds later you're back where you were.", "Teleport", L_INSTANT,
-     G_NONE, tpOk, [] { fakeStart(1); }, nullptr, nullptr},
-    {"Fake Fake Teleport", "A fake teleport that sends you back... then takes you there for real.", "Teleport", L_INSTANT, G_NONE, tpOk,
-     [] { fakeStart(2); }, nullptr, nullptr},
-    {"Fake Fake Fake Teleport", "There, back, there for real... and back again.", "Teleport", L_INSTANT, G_NONE, tpOk,
-     [] { fakeStart(3); }, nullptr, nullptr},
-    {"Fake Fake Fake Fake Teleport", "There, back, there, back... and there for real this time. Probably.", "Teleport", L_INSTANT, G_NONE,
-     tpOk, [] { fakeStart(4); }, nullptr, nullptr},
-    {"Fake Crash", "The game freezes, or stutters, or slows to a crawl and freezes... then carries on.", "Time", L_INSTANT, G_NONE,
-     [] { return !g_crashBusy; }, fakeCrash, nullptr, nullptr},
-    {"Spawn Police", "A cop or two appear right next to you, and they're after you.", "Peds", L_INSTANT, G_NONE, hostileOk,
-     [] { hostileStart(false); }, nullptr, nullptr},
-    {"Spawn Tanks", "Four hostile tanks surround you.", "Vehicles", L_INSTANT, G_NONE, hostileOk, [] { hostileStart(true); }, nullptr, nullptr},
-    {"Randomize Loadout", "Your weapons are swapped for a random set: at least one, some places left empty.", "Player", L_INSTANT, G_NONE,
-     loadoutOk, loadoutStart, nullptr, nullptr},
-    {"Grenade Launchers For Everyone", "You and everyone around you get a grenade launcher.", "Peds", L_INSTANT, G_NONE, launchersOk,
-     launchersStart, nullptr, nullptr},
-    {"Traffic Magnet", "Every driver around you tries to drive into you.", "Vehicles", L_LONG, G_NONE, needNearby, [] { g_magnetTask = 0; },
-     magnetTick, magnetStop},
-    {"Surprise Passengers", "People nearby are suddenly sitting in your vehicle's free seats.", "Peds", L_INSTANT, G_NONE, passengersOk, passengers,
-     nullptr, nullptr},
-    {"Teleporter Malfunction", "You keep blinking to random spots around the area.", "Teleport", L_SHORT, G_NONE, tpOk, [] { g_malfNext = 0; },
-     malfunctionTick, nullptr},
-    {"Teleport a Few Meters", "You blink a couple of metres away.", "Teleport", L_INSTANT, G_NONE, tpOk, [] { hopTo(2.f, 5.f); }, nullptr, nullptr},
-    {"Ignite Player", "You're on fire, and it keeps burning.", "Player", L_SHORT, G_NONE, [] { return exists(self()) && !PED::IS_PED_DEAD_OR_DYING(self(), TRUE); },
-     [] { FIRE::START_ENTITY_FIRE(self(), 0.f, 0, 0); },
-     [](double) {
-         static double next = 0;
-         if (g_now < next) return;
-         next = g_now + 0.4;
-         const Ped me = self();
-         if (!exists(me) || PED::IS_PED_DEAD_OR_DYING(me, TRUE)) return;
-         if (!FIRE::IS_ENTITY_ON_FIRE(me) && !PED::IS_PED_SWIMMING(me)) FIRE::START_ENTITY_FIRE(me, 0.f, 0, 0);
-         const int floor = std::max(1, ENTITY::GET_ENTITY_MAX_HEALTH(me, FALSE) / 4);
-         if (ENTITY::GET_ENTITY_HEALTH(me) < floor) ENTITY::SET_ENTITY_HEALTH(me, floor, Entity{}, FALSE, FALSE);
-     },
-     [] { if (exists(self())) FIRE::STOP_ENTITY_FIRE(self(), FALSE, FALSE); }},
-    {"Peds Go Flying", "Everyone on foot around you is knocked off their feet and sent flying, high and away from you, and "
-     "anyone who comes near after.", "Peds", L_SHORT, G_NONE, needNearby, [] { g_pgf = PedsFly{}; }, pedsFlyTick,
-     [] {
-         char m[64];
-         snprintf(m, sizeof m, "chaos: Peds Go Flying over: %d thrown", g_pgf.total);
-         logLine(m);
-         g_pgf = PedsFly{};
-     }},
-    {"Ped Rain", "People of every kind fall from the sky around you: cops, gang members, tourists, story characters...", "Peds",
-     L_SHORT, G_NONE, nullptr, [] { rainStart(g_pedRain); }, [](double) { rainTick(g_pedRain); }, [] { rainStop(g_pedRain); }},
-    {"Animal Rain", "Animals of every kind fall from the sky around you: gators, sharks, flamingos, frogs...", "Peds", L_SHORT,
-     G_NONE, nullptr, [] { rainStart(g_animalRain); }, [](double) { rainTick(g_animalRain); }, [] { rainStop(g_animalRain); }},
-
-    // ---- World ----
-    {"Shockwave", "Everything around you is blown away.", "World", L_INSTANT, G_NONE, needNearby,
-     [] {
-         const Vector3 c = coords(self());
-         // v0.12.4 ("greatly expand the radius on shockwave"): 90 m (was 25), up to 100 people and 80 vehicles
-         pushAwayAll(pedsWide(90.f, 100), c, 90.f, 45.f, 0.35f);
-         pushAwayAll(vehiclesWide(90.f, 80), c, 90.f, 45.f, 0.35f);
-     },
-     nullptr, nullptr},
-    {"Anti-Gravity Zone", "People and vehicles around you float up and hang in the air.", "World", L_SHORT, G_FLOAT, needNearby,
-     [] { g_floatNext = 0; }, [](double) { floatTick(); }, floatStop},
-    {"Earthquake", "The ground shakes: the camera jolts, cars hop, people fall.", "World", L_SHORT, G_NONE, nullptr,
-     [] { g_quakeCam = g_quakeNext = 0; }, [](double) { quakeTick(); }, nullptr},
-    {"Meteor Shower", "Explosions rain down around you (not too close).", "World", L_SHORT, G_NONE, nullptr,
-     [] { g_meteorNext = 0; }, [](double) { meteorTick(); }, nullptr},
-    {"Explosion Ahead", "A small explosion 15 m in front of you.", "World", L_INSTANT, G_NONE, nullptr,
-     [] { FIRE::ADD_EXPLOSION(ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(self(), vec(0.f, 15.f, 0.f)), 0, 1.0f, TRUE, FALSE, 1.0f); },
-     nullptr, nullptr},
-    {"Low Gravity", "A quarter of normal gravity: huge jumps, slow falls, floaty cars.", "World", L_LONG, G_GRAVITY, nullptr,
-     [] { gravStart(0.25f); }, gravTick, gravStop},
-    {"Zero Gravity", "Vehicles drift off the ground and a jump floats you away. You land safely.", "World", L_SHORT, G_GRAVITY,
-     nullptr, [] { gravStart(0.f); }, gravTick, gravStop},
-
-    // ---- Time ----
-    // SET_TIME_SCALE is held every frame while slowed, then set back to 1 once (Kerosene world.cpp Game Speed).
-    {"Slow Motion", "The game runs at half speed.", "Time", L_SHORT, G_SPEED, nullptr, nullptr,
-     [](double) { MISC::SET_TIME_SCALE(0.5f); }, [] { MISC::SET_TIME_SCALE(1.0f); }},
-    {"Bullet Time", "The game runs at a quarter speed.", "Time", L_SHORT, G_SPEED, nullptr, nullptr,
-     [](double) { MISC::SET_TIME_SCALE(0.25f); }, [] { MISC::SET_TIME_SCALE(1.0f); }},
-    {"Time Lapse", "The clock races: a whole day in seconds.", "Time", L_SHORT, G_CLOCK, nullptr, [] { g_lapseAcc = 0; },
-     lapseTick, nullptr},
-    {"Midnight", "It's suddenly midnight.", "Time", L_INSTANT, G_NONE, nullptr, [] { CLOCK::SET_CLOCK_TIME(0, 0, 0, FALSE); }, nullptr,
-     nullptr},
-    {"High Noon", "It's suddenly noon.", "Time", L_INSTANT, G_NONE, nullptr, [] { CLOCK::SET_CLOCK_TIME(12, 0, 0, FALSE); }, nullptr,
-     nullptr},
-
-    // ---- Weather (falls back to the game's own when it runs out) ----
-    {"Thunderstorm", "A thunderstorm rolls in.", "Weather", L_LONG, G_WEATHER, nullptr, [] { weatherSet("am_thunder_storm"); },
-     nullptr, weatherRelease},
-    {"Hurricane", "Hurricane weather.", "Weather", L_LONG, G_WEATHER, nullptr, [] { weatherSet("am_hurricane"); }, nullptr,
-     weatherRelease},
-    {"Pea Soup", "Thick fog.", "Weather", L_LONG, G_WEATHER, nullptr, [] { weatherSet("am_veryfoggy"); }, nullptr, weatherRelease},
-    {"Sandstorm", "A sandstorm.", "Weather", L_LONG, G_WEATHER, nullptr, [] { weatherSet("sandstorm"); }, nullptr, weatherRelease},
-    // ---- From GTA V Chaos Mod (v0.10.23) ----
-    {"Explosive Peds", "Anyone near you who gets hurt, knocked over or killed blows up.", "Peds", L_SHORT, G_NONE, needNearby, nullptr,
-     explosivePedsTick, explosivePedsStop},
-    {"Frozen Peds", "Everyone around you is stuck where they stand, drivers and their cars too.", "Peds", L_SHORT, G_NONE, needNearby, nullptr,
-     frozenTick, [] {
-         releaseAll(g_frozen, [](const Entity& e) { ENTITY::FREEZE_ENTITY_POSITION(e, FALSE); });
-         char m[96];
-         snprintf(m, sizeof m, "chaos: Frozen Peds: %d frozen in all", g_frozenCount);
-         logLine(m);
-     }},
-    {"Invisible Peds", "Everyone around you turns invisible.", "Peds", L_LONG, G_NONE, needNearby, nullptr,
-     [](double) { holdPeds(g_hidden, [](const Entity& p) { ENTITY::SET_ENTITY_VISIBLE(p, FALSE); }); },
-     [] { releaseAll(g_hidden, [](const Entity& p) { ENTITY::SET_ENTITY_VISIBLE(p, TRUE); }); }},
-    {"Invincible Peds", "Nobody around you can be hurt.", "Peds", L_LONG, G_NONE, needNearby, nullptr,
-     [](double) { holdPeds(g_tough, [](const Entity& p) { ENTITY::SET_ENTITY_INVINCIBLE(p, TRUE); }); },
-     [] { releaseAll(g_tough, [](const Entity& p) { ENTITY::SET_ENTITY_INVINCIBLE(p, FALSE); }); }},
-    {"Dance Party", "Everyone on foot around you starts dancing.", "Peds", L_SHORT, G_PEDS, needNearby, [] { g_dance.clear(); g_danceHash.clear(); g_danceNext = 0; },
-     danceTick, danceStop},
-    {"Everyone Flees", "Everyone runs from you, drivers too.", "Peds", L_SHORT, G_PEDS, needNearby, [] { g_flee.clear(); g_fleeNext = 0; },
-     fleeTick, fleeStop},
-    {"Obliterate Nearby Peds", "The people nearest you blow up.", "Peds", L_INSTANT, G_NONE, needNearby, obliterate, nullptr, nullptr},
-    {"Everyone Out", "Everyone in the vehicles around you gets out.", "Peds", L_INSTANT, G_NONE, needNearby, everyoneOut, nullptr, nullptr},
-    {"Kill Engine", "Your engine dies.", "Vehicles", L_INSTANT, G_NONE, needVehicle, killEngine, nullptr, nullptr},
-    {"Repair All Vehicles", "Every vehicle around you, yours too, is good as new.", "Vehicles", L_INSTANT, G_NONE, nullptr, repairAll,
-     nullptr, nullptr},
-    {"Pop Tires of Every Vehicle", "Every tire of every vehicle around you bursts, yours too, and keeps bursting on any that comes near.",
-     "Vehicles", L_SHORT, G_NONE, nullptr, [] { g_popNext = 0; }, popTick, nullptr},
-    {"30 MPH Limit", "No vehicle around you, yours included, goes faster than 30 mph.", "Vehicles", L_LONG, G_NONE, nullptr, nullptr,
-     limitTick, limitStop},
-    {"Full Acceleration", "Your vehicle won't stop speeding up.", "Vehicles", L_SHORT, G_NONE, needVehicle, nullptr, fullAccelTick, nullptr},
-    {"Lock All Vehicles", "Every vehicle around you is locked: no stealing.", "Vehicles", L_LONG, G_NONE, needNearby, nullptr, lockAllTick,
-     [] { releaseAll(g_locked, [](const Entity& v) { VEHICLE::SET_VEHICLE_DOORS_LOCKED(v, 1); }); }},
-    {"Beyblade", "Every vehicle within 400 m spins like a top, boats too: parked ones and NPCs', not yours.", "Vehicles", L_SHORT, G_NONE,
-     needNearby, nullptr, beybladeTick, nullptr},
-    {"Jumpy Traffic", "Every vehicle around you, yours too, keeps hopping.", "Vehicles", L_SHORT, G_NONE, nullptr, [] { g_hopNext = 0; },
-     jumpyTick, nullptr},
-    {"Doors Fall Off", "Your vehicle's doors, hood and trunk come off.", "Vehicles", L_INSTANT, G_NONE, needVehicle, doorsOff, nullptr, nullptr},
-    {"Pacifist", "Hurt anyone, or any animal, and you burn to death. Shoot all you like: just don't hit anything alive.", "Player",
-     L_LONG, G_NONE, nullptr, pacifistStart, pacifistTick, nullptr},
-    {"No Sprint or Jump", "You can't run or jump.", "Player", L_LONG, G_NONE, nullptr, nullptr, noSprintTick, nullptr},
-    {"Ragdoll", "You fall over.", "Player", L_INSTANT, G_NONE, [] { return !inVehicle() && !g_ko.on && exists(self()); },
-     [] { TASK::CLEAR_PED_TASKS_IMMEDIATELY(self(), FALSE, FALSE); knockOut(); }, nullptr, nullptr},
-    {"Never Wanted", "The police lose interest in you.", "Player", L_LONG, G_NONE, nullptr, nullptr,
-     [](double) { PLAYER::CLEAR_PLAYER_WANTED_LEVEL(self()); }, nullptr},
-    {"Most Wanted", "Five stars.", "Player", L_INSTANT, G_NONE, nullptr, [] { raiseWanted(5); }, nullptr, nullptr},
-    {"Drunk", "You've had a few too many.", "Player", L_LONG, G_NONE, nullptr, [] { PED::_SET_PED_DRUNKNESS(self(), TRUE, 1.0f); },
-     nullptr, [] { PED::_SET_PED_DRUNKNESS(self(), FALSE, 0.f); }},
-    {"Teleport Into Nearby Vehicle", "You're put in the nearest other vehicle: at the wheel if there's room, the driver thrown out if "
-     "not. In a vehicle already, you jump to the next one.", "Player", L_INSTANT, G_EJECT, [] { return needNearby(); }, hopIn, nullptr, nullptr},
-    {"Musical Chairs", "You swap to a random free seat in your vehicle.", "Vehicles", L_INSTANT, G_NONE, seatsFree, musicalChairs, nullptr,
-     nullptr},
-    {"Everyone Is Small", "Everyone shrinks to half size, you included.", "Peds", L_LONG, G_SIZE,
-     [] { return sizeOk() && needNearby(); }, [] { crowdStart(0.5f); }, crowdTick, crowdStop},
-    {"Everyone Is Huge", "Everyone grows to twice their size, you included.", "Peds", L_LONG, G_SIZE,
-     [] { return sizeOk() && needNearby(); }, [] { crowdStart(2.0f); }, crowdTick, crowdStop},
-    {"Kickflip", "You, or your vehicle, pop up, do a barrel roll, land and carry on.", "Player", L_INSTANT, G_NONE, kickOk, kickStart,
-     nullptr, nullptr},
-    {"Superhot", "Time only moves when you move.", "Time", L_LONG, G_SPEED, nullptr, [] { g_hotScale = 1.f; }, superhotTick,
-     [] { MISC::SET_TIME_SCALE(1.0f); }},
-    // ---- Meta (v0.10.22): the chaos itself. Their own timer (Meta Effect Every), never in a vote.
-    {"2x Chaos Speed (Meta)", "The timer to the next effect runs twice as fast.", "Meta", L_META, G_META_SPEED, nullptr,
-     [] { g_chaosSpeed = 2.f; }, nullptr, [] { g_chaosSpeed = 1.f; }},
-    {"5x Chaos Speed (Meta)", "The timer to the next effect runs five times as fast.", "Meta", L_META, G_META_SPEED, nullptr,
-     [] { g_chaosSpeed = 5.f; }, nullptr, [] { g_chaosSpeed = 1.f; }},
-    {"0.5x Chaos Speed (Meta)", "The timer to the next effect runs at half speed.", "Meta", L_META, G_META_SPEED, nullptr,
-     [] { g_chaosSpeed = 0.5f; }, nullptr, [] { g_chaosSpeed = 1.f; }},
-    {"2x Effect Duration (Meta)", "New effects run for double their time.", "Meta", L_META, G_META_LEN, nullptr,
-     [] { g_lenMul = 2.f; }, nullptr, [] { g_lenMul = 1.f; }},
-    {"0.5x Effect Duration (Meta)", "New effects run for half their time.", "Meta", L_META, G_META_LEN, nullptr,
-     [] { g_lenMul = 0.5f; }, nullptr, [] { g_lenMul = 1.f; }},
-    {"Combo Time (Meta)", "Each time the timer runs out, two more random effects come with the new one.", "Meta", L_META,
-     G_META_MULTI, nullptr, [] { g_multi = 3; }, nullptr, [] { g_multi = 1; }},
-    {"Double Combo Time (Meta)", "Each time the timer runs out, four more random effects come with the new one.", "Meta", L_META,
-     G_META_MULTI, nullptr, [] { g_multi = 5; }, nullptr, [] { g_multi = 1; }},
-    {"No Chaos (Meta)", "The timer stops and every effect ends; nothing starts until it's over. Enjoy the quiet.", "Meta", L_META, G_META_MULTI, nullptr,
-     noChaosStart, nullptr, [] { g_noChaos = false; }},
-    {"What's Happening? (Meta)", "The timer bar and the effect list are replaced by just \"What's Happening?\".", "Meta", L_META, G_NONE, nullptr,
-     [] { g_hideUi = true; }, nullptr, [] { g_hideUi = false; }},
-    {"Re-Invoke Recent Effects (Meta)", "The last three effects happen again.", "Meta", L_INSTANT, G_NONE,
-     [] { return !g_history.empty(); }, reinvokeStart, nullptr, nullptr},
-};
-std::vector<Effect> kEffects(std::begin(kBuiltIn), std::end(kBuiltIn));
+const Effect* const kBuiltIn = nullptr;
+const int kBuiltInCount = 0;
+std::vector<Effect> kEffects(kBuiltIn, kBuiltIn + kBuiltInCount);
 int kCount = int(kEffects.size());
 std::vector<char> g_enabled;  // its weight isn't 0
 std::vector<int> g_weight;
@@ -5974,16 +4743,97 @@ struct PackFx {
     int idx = -1;  // in kEffects
     bool dead = false;
     int lua = -1;  // v0.12.0: an effect from a Lua file (lua_packs.inc): its functions in luapk::g_fx
+    std::wstring sound;  // v0.14.5: its own sound's full path, checked when it loaded (empty: none)
 };
 std::vector<PackFx> g_packFx;
 void luaStart(int n);
 void luaTick(int n, double dt);
 void luaStop(int n);
 int luaUsable(int n);
-constexpr int kPackSlots = 256;
+constexpr int kPackSlots = 512;  // v0.14.0: was 256 (the built-in effects are a pack now)
 std::string g_loadingPack;  // the pack whose ChaosVI_RegisterPack runs now
 std::map<std::string, int> g_packGroups;  // conflict names -> groups (1000 up)
 int g_packFaults = 0;
+// pack.json (v0.13.6): a pack folder may hold pack.json with the pack's name, author, description, version and link,
+// shown on Effects by Pack and used by the workshop. Without one the pack is named after its folder. Only these five
+// keys are read, each a string; anything else in the file is ignored.
+struct PackInfo { std::string folder, name, author, description, version, link, raw; };  // raw: the name before any (folder)
+std::vector<PackInfo> g_packInfo;
+std::string jsonStr(const std::string& s, const char* key, size_t maxLen) {
+    const std::string k = std::string("\"") + key + "\"";
+    size_t p = 0;
+    while ((p = s.find(k, p)) != std::string::npos) {
+        size_t q = p + k.size();
+        while (q < s.size() && isspace(uint8_t(s[q]))) ++q;
+        if (q >= s.size() || s[q] != ':') { p = q; continue; }
+        ++q;
+        while (q < s.size() && isspace(uint8_t(s[q]))) ++q;
+        if (q >= s.size() || s[q] != '"') return "";
+        std::string out;
+        for (++q; q < s.size() && s[q] != '"' && out.size() < maxLen; ++q) {
+            char c = s[q];
+            if (c == '\\' && q + 1 < s.size()) {
+                c = s[++q];
+                if (c == 'n' || c == 't' || c == 'r') c = ' ';
+                else if (c == 'u' && q + 4 < s.size()) {
+                    const unsigned v = unsigned(strtoul(s.substr(q + 1, 4).c_str(), nullptr, 16));
+                    q += 4;
+                    if (v < 0x80) c = char(v);
+                    else if (v < 0x800) { out += char(0xC0 | (v >> 6)); c = char(0x80 | (v & 0x3F)); }
+                    else { out += char(0xE0 | (v >> 12)); out += char(0x80 | ((v >> 6) & 0x3F)); c = char(0x80 | (v & 0x3F)); }
+                }
+            }
+            if (uint8_t(c) < 0x20) c = ' ';
+            out += c;
+        }
+        return out;
+    }
+    return "";
+}
+// The pack's name for a folder: pack.json's "name", or the folder's; made unique (a second pack with the same name gets
+// its folder name after it, and no pack may call itself "Chaos VI").
+std::string packNameFor(const std::wstring& folder, const char* folderName) {
+    for (const PackInfo& pi : g_packInfo)
+        if (pi.folder == folderName) return pi.name;
+    PackInfo pi;
+    pi.folder = folderName;
+    std::string js;
+    if (FILE* fp = _wfopen((folder + L"pack.json").c_str(), L"rb")) {
+        char buf[4096];
+        for (size_t got; (got = fread(buf, 1, sizeof buf, fp)) > 0 && js.size() < (64u << 10);) js.append(buf, got);
+        fclose(fp);
+    }
+    if (js.size() >= 3 && js.compare(0, 3, "\xEF\xBB\xBF") == 0) js.erase(0, 3);
+    pi.name = jsonStr(js, "name", 48);
+    pi.author = jsonStr(js, "author", 48);
+    pi.description = jsonStr(js, "description", 400);
+    pi.version = jsonStr(js, "version", 16);
+    pi.link = jsonStr(js, "link", 200);
+    while (!pi.name.empty() && pi.name.back() == ' ') pi.name.pop_back();
+    if (pi.name.empty()) pi.name = folderName;
+    pi.raw = pi.name;
+    // v0.14.0: only the effects\Chaos VI folder (the built-in effects, a Lua pack) may be called Chaos VI
+    bool clash = _stricmp(pi.name.c_str(), "Chaos VI") == 0 && _stricmp(folderName, "Chaos VI") != 0;
+    for (const PackInfo& o : g_packInfo) clash = clash || _stricmp(o.name.c_str(), pi.name.c_str()) == 0;
+    if (clash) pi.name += std::string(" (") + folderName + ")";
+    if (!js.empty()) {
+        char m[300];
+        snprintf(m, sizeof m, "chaos: pack %s: pack.json: \"%s\"%s%s%s%s", folderName, pi.name.c_str(), pi.author.empty() ? "" : " by ",
+                 pi.author.c_str(), pi.version.empty() ? "" : " v", pi.version.c_str());
+        logLine(m);
+    }
+    g_packInfo.push_back(pi);
+    return pi.name;
+}
+const PackInfo* packInfoNamed(const std::string& name) {
+    for (const PackInfo& pi : g_packInfo)
+        if (pi.name == name) return &pi;
+    return nullptr;
+}
+void KEROSENE_CALL onPackVersion(void* u, char* out, uint32_t n) {
+    const size_t k = size_t(reinterpret_cast<intptr_t>(u));
+    snprintf(out, n, "%s", k < g_packInfo.size() && !g_packInfo[k].version.empty() ? ("v" + g_packInfo[k].version).c_str() : "");
+}
 int guardedVoid(void (*f)()) {
     __try { f(); return 1; } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
@@ -5992,9 +4842,6 @@ int guardedTickCall(void (*f)(double), double dt) {
 }
 int guardedUsable(int (*f)()) {
     __try { return f() ? 1 : 0; } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
-}
-int guardedRegister(ChaosRegisterFn f, const ChaosApi* api, int* added) {
-    __try { *added = f(api); return 1; } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 void packFault(int n, const char* where) {
     PackFx& p = g_packFx[size_t(n)];
@@ -6042,7 +4889,7 @@ int packAdd(const ChaosEffect* d) {
     else if (d->length < CHAOS_INSTANT || d->length > CHAOS_META) why = "length isn't instant, short, long or meta";
     else if (!d->start && !d->tick) why = "no start or tick";
     else if (effectIndexByName(d->name) >= 0) why = "an effect of that name is already there";
-    else if (int(g_packFx.size()) >= kPackSlots) why = "too many pack effects (256 in all)";
+    else if (int(g_packFx.size()) >= kPackSlots) why = "too many pack effects (512 in all)";
     if (why) {
         snprintf(m, sizeof m, "chaos: pack %s: effect %s refused: %s", g_loadingPack.c_str(), d && d->name ? d->name : "(no name)", why);
         logLine(m);
@@ -6055,87 +4902,53 @@ int packAdd(const ChaosEffect* d) {
     p.idx = kCount;
     g_packFx.push_back(p);
     int group = 0;  // G_NONE
-    if (d->conflict && _stricmp(d->conflict, "player size") == 0) {
-        group = G_SIZE;  // v0.12.3: a pack effect that changes your size never runs with Little Fella, Huge Player or Everyone Is Small/Huge
+    // v0.14.1: conflict names shared with Chaos VI's own groups, so a pack effect and a built-in one that clash never run together.
+    static const struct { const char* name; int group; } kNamed[] = {
+        {"player size", G_SIZE}, {"game speed", G_SPEED}, {"gravity", G_GRAVITY}, {"weather", G_WEATHER}, {"clock", G_CLOCK},
+        {"peds", G_PEDS}, {"float", G_FLOAT}, {"player visibility", G_PLAYER_VIS}, {"god mode", G_PLAYER_GOD},
+        {"vehicle exit", G_EJECT}, {"body swap", G_MORPH}, {"camera", G_CAMERA}, {"crowd size", G_CROWD_SIZE},
+        {"screen", G_FILTER}, {"head", G_HEAD}, {"chaos speed", G_META_SPEED}, {"effect duration", G_META_LEN},
+        {"effect count", G_META_MULTI}};
+    bool named = false;
+    if (d->conflict) for (const auto& k : kNamed) if (_stricmp(d->conflict, k.name) == 0) { group = k.group; named = true; break; }
+    if (named) {
     } else if (d->conflict && *d->conflict) {
         auto it = g_packGroups.find(d->conflict);
         if (it == g_packGroups.end()) it = g_packGroups.emplace(d->conflict, 1000 + int(g_packGroups.size())).first;
         group = it->second;
     }
     static const int lens[] = {L_INSTANT, L_SHORT, L_LONG, L_META};
-    const std::string desc = std::string(d->desc && *d->desc ? d->desc : "An effect from a pack.") + " (Pack: " + g_loadingPack + ")";
+    std::string desc = d->desc && *d->desc ? d->desc : "An effect from a pack.";
+    if (g_loadingPack != "Chaos VI") desc += " (Pack: " + g_loadingPack + ")";
     Effect e{keep(d->name), keep(desc), keep(d->category), lens[d->length], group, kThunks[size_t(n)].usable,
              kThunks[size_t(n)].start, kThunks[size_t(n)].tick, kThunks[size_t(n)].stop};
     kEffects.push_back(e);
     kCount = int(kEffects.size());
     return 1;
 }
-void packNotify(const char* text) { if (text) notify(text); }
-void packLog(const char* text) {
-    if (!text) return;
-    const std::string line = "pack " + g_loadingPack + ": " + text;
-    logLine(line.c_str());
-}
-int packJob(void (*fn)(void*), void* user) { return fn && postJob(fn, user) ? 1 : 0; }
-double packNow() { return g_now; }
-const ChaosApi kPackApi = {CHAOSVI_PACK_VERSION, packAdd, packNotify, packLog, packJob, packNow};
-
-// Every DLL in mods\ChaosVI\effects\<pack>\: loaded, and its ChaosVI_RegisterPack called. A pack stays loaded until the
-// game closes (ViceHook's reload doesn't unload it; loaded again, it's the same DLL).
-std::vector<HMODULE> g_packMods;  // v0.12.6: every pack DLL this load opened, closed again by Reload Effects
+// v0.14.0: C++ pack DLLs (0.11.1-0.13.6) are no longer loaded; every effect comes from the Lua packs in
+// mods\ChaosVI\effects\<pack>\, the built-in ones from effects\Chaos VI\ (lua_packs.inc).
 void loadPacks() {
     const std::wstring root = menu::pluginDir() + L"ChaosVI\\effects\\";
     CreateDirectoryW((menu::pluginDir() + L"ChaosVI").c_str(), nullptr);
     CreateDirectoryW(root.c_str(), nullptr);
-    WIN32_FIND_DATAW dir;
-    HANDLE hd = FindFirstFileW((root + L"*").c_str(), &dir);
-    int packs = 0;
-    const int before = kCount;
-    if (hd != INVALID_HANDLE_VALUE) {
-        do {
-            if (!(dir.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || dir.cFileName[0] == L'.') continue;
-            const std::wstring folder = root + dir.cFileName + L"\\";
-            char packName[MAX_PATH];
-            WideCharToMultiByte(CP_UTF8, 0, dir.cFileName, -1, packName, MAX_PATH, nullptr, nullptr);
-            WIN32_FIND_DATAW f;
-            HANDLE hf = FindFirstFileW((folder + L"*.dll").c_str(), &f);
-            if (hf == INVALID_HANDLE_VALUE) continue;
-            do {
-                char m[300], file[MAX_PATH];
-                WideCharToMultiByte(CP_UTF8, 0, f.cFileName, -1, file, MAX_PATH, nullptr, nullptr);
-                HMODULE mod = LoadLibraryW((folder + f.cFileName).c_str());
-                if (mod) g_packMods.push_back(mod);
-                if (!mod) {
-                    snprintf(m, sizeof m, "chaos: pack %s: %s didn't load (error %lu)", packName, file, GetLastError());
-                    logLine(m);
-                    continue;
-                }
-                const auto reg = reinterpret_cast<ChaosRegisterFn>(GetProcAddress(mod, "ChaosVI_RegisterPack"));
-                if (!reg) {
-                    snprintf(m, sizeof m, "chaos: pack %s: %s has no ChaosVI_RegisterPack: not a Chaos VI pack", packName, file);
-                    logLine(m);
-                    continue;
-                }
-                g_loadingPack = packName;
-                const int had = kCount;
-                int ret = 0;
-                if (!guardedRegister(reg, &kPackApi, &ret)) {
-                    snprintf(m, sizeof m, "chaos: pack %s: %s faulted while adding its effects (%d added before that)", packName, file, kCount - had);
-                    logLine(m);
-                } else {
-                    snprintf(m, sizeof m, "chaos: pack %s: %s added %d effect%s", packName, file, kCount - had, kCount - had == 1 ? "" : "s");
-                    logLine(m);
-                }
-                ++packs;
-            } while (FindNextFileW(hf, &f));
-            FindClose(hf);
-        } while (FindNextFileW(hd, &dir));
-        FindClose(hd);
-    }
-    g_loadingPack.clear();
-    char m[160];
-    snprintf(m, sizeof m, "chaos: %d built-in effects, %d from %d pack file%s", before, kCount - before, packs, packs == 1 ? "" : "s");
-    logLine(m);
+    CreateDirectoryW((menu::pluginDir() + L"ChaosVI\\sounds").c_str(), nullptr);  // v0.14.5: where your activate.mp3 goes
+    if (GetFileAttributesW((root + L"Chaos VI").c_str()) == INVALID_FILE_ATTRIBUTES)
+        logLine("chaos: effects\\Chaos VI is missing: Chaos VI's own effects won't be there (reinstall it from the release zip)");
+    WIN32_FIND_DATAW d;
+    HANDLE hd = FindFirstFileW((root + L"*").c_str(), &d);
+    if (hd == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || d.cFileName[0] == L'.') continue;
+        WIN32_FIND_DATAW f;
+        HANDLE hf = FindFirstFileW((root + d.cFileName + L"\\*.dll").c_str(), &f);
+        if (hf == INVALID_HANDLE_VALUE) continue;
+        FindClose(hf);
+        char name[MAX_PATH];
+        WideCharToMultiByte(CP_UTF8, 0, d.cFileName, -1, name, MAX_PATH, nullptr, nullptr);
+        logLine(("chaos: pack " + std::string(name) + ": has a .dll: C++ packs aren't loaded any more, only .lua files").c_str());
+    } while (FindNextFileW(hd, &d));
+    FindClose(hd);
 }
 #include "lua_packs.inc"  // v0.12.0: effect packs written in Lua
 
@@ -6150,6 +4963,7 @@ std::vector<Active> g_active;
 struct Recent {
     int idx;
     double at;
+    int owner = -1;  // v0.14.3: the effect that really ran (a fake shows as another): chaos.reveal replaces its line
 };
 std::vector<Recent> g_recent;  // instant effects, shown for 90 s (v0.13.5; was 5 s), the newest 12
 int g_lastIdx = -1;
@@ -6187,7 +5001,10 @@ void stopOne(size_t k) {
 void stopAll() {
     g_cancelling = true;
     while (!g_active.empty()) stopOne(g_active.size() - 1);
+    if (g_gravOn) gravHelper(1.f);        // v0.14.0: in case a Lua effect's stop didn't get to it
+    if (g_weatherBefore) weatherRelease();
     peeStop();  // Take a Piss is instant now (v0.10.22): one still waiting for its turn ends here
+    luapk::runStopAll();  // v0.14.5: rains, sizes, Locked In... still on
     g_cancelling = false;
     g_recent.clear();
 }
@@ -6203,6 +5020,54 @@ void noChaosStart() {
     logLine("chaos: No Chaos: effects stopped, timer paused");
 }
 
+bool g_actSound = true;
+int g_soundVol = 80;            // percent
+std::vector<char> g_fxSound;    // each effect's own sound on (1) or off; only effects with one have a row
+std::vector<KeroItem> g_soundRow;
+std::wstring defaultSound() {
+    static const wchar_t* const kExt[] = {L"mp3", L"ogg", L"wav", L"flac"};
+    for (const wchar_t* x : kExt) {
+        const std::wstring p = menu::pluginDir() + L"ChaosVI\\sounds\\activate." + x;
+        const DWORD a = GetFileAttributesW(p.c_str());
+        if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) return p;
+    }
+    return L"";
+}
+void playActivation(int i) {
+    if (!g_actSound || g_soundVol <= 0) return;
+    std::wstring path;
+    for (const PackFx& p : g_packFx)
+        if (p.idx == i && !p.sound.empty() && (size_t(i) >= g_fxSound.size() || g_fxSound[size_t(i)])) path = p.sound;
+    if (path.empty()) path = defaultSound();
+    if (path.empty()) return;
+    const int r = cvi_audio_play(path.c_str(), float(g_soundVol) / 100.f);
+    static int logged = 0;
+    if (r != 0 && logged < 5) {
+        ++logged;
+        char m[MAX_PATH + 120], f[MAX_PATH];
+        WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, f, MAX_PATH, nullptr, nullptr);
+        snprintf(m, sizeof m, "chaos: sound: %s (%s)", r == -1 ? "no sound device" : r == -2 ? "16 already playing" : "couldn't play the file", f);
+        logLine(m);
+    }
+}
+void previewSound(const std::wstring& path) {
+    if (menu::g_open && !path.empty() && g_soundVol > 0) cvi_audio_play(path.c_str(), float(g_soundVol) / 100.f);
+}
+void KEROSENE_CALL onActSound(void*, int32_t v) {
+    g_actSound = v != 0;
+    if (g_actSound) previewSound(defaultSound());
+}
+void KEROSENE_CALL onSoundVol(void*, int32_t v) {
+    g_soundVol = std::max(0, std::min(100, int(v)));
+    if (g_actSound) previewSound(defaultSound());
+}
+void KEROSENE_CALL onFxSound(void* user, int32_t v) {
+    const size_t i = size_t(reinterpret_cast<intptr_t>(user));
+    if (i < g_fxSound.size()) g_fxSound[i] = v != 0;
+    if (v)
+        for (const PackFx& p : g_packFx)
+            if (p.idx == int(i) && !p.sound.empty()) previewSound(p.sound);
+}
 void startEffect(int i) {
     if (i < 0 || i >= kCount) return;
     const Effect& e = kEffects[i];
@@ -6214,6 +5079,7 @@ void startEffect(int i) {
     }
     g_shownAs = -1;
     if (e.start) e.start();
+    playActivation(i);
     g_lastIdx = i;
     const int shown = g_shownAs >= 0 ? g_shownAs : i;  // a fake shows as the effect it pretends to be
     g_shownAs = -1;
@@ -6232,7 +5098,7 @@ void startEffect(int i) {
         len = std::max(1.0, len);
         g_active.push_back({i, g_now + len, len});
     } else {
-        g_recent.push_back({shown, g_now});
+        g_recent.push_back({shown, g_now, i});
     }
 }
 
@@ -7028,17 +5894,15 @@ uint32_t withAlpha(uint32_t rgb, float a) { return (rgb << 8) | uint32_t(std::ma
 
 void drawSplash() {
     const double t = g_now - g_splashAt;
-    if (t < 0.0 || t > kSplashLen) return;
+    if (!menu::g_splashOn || t < 0.0 || t > kSplashLen) return;
     const float a = float(t < 0.35 ? t / 0.35 : t > kSplashLen - 0.7 ? (kSplashLen - t) / 0.7 : 1.0);
     const float pop = float(t < 0.35 ? 0.85 + 0.15 * t / 0.35 : 1.0);  // grows into place as it fades in
     const float big = 0.12f * pop, sub = 0.040f * pop;
     const float y = 0.30f + (0.12f - big) * 0.5f;
     drawText("Chaos VI", 0.5f + 0.004f, y + 0.006f, big, withAlpha(0x000000, a * 0.6f), 1);  // shadow
     drawText("Chaos VI", 0.5f, y, big, withAlpha(0xFF4FA3, a), 1);
-    if (menu::g_credit) {
-        drawText("by Ghostdudes", 0.5f + 0.002f, y + big * 1.08f + 0.003f, sub, withAlpha(0x000000, a * 0.6f), 1);
-        drawText("by Ghostdudes", 0.5f, y + big * 1.08f, sub, withAlpha(0x3DA5FF, a), 1);
-    }
+    drawText("by Ghostdudes", 0.5f + 0.002f, y + big * 1.08f + 0.003f, sub, withAlpha(0x000000, a * 0.6f), 1);
+    drawText("by Ghostdudes", 0.5f, y + big * 1.08f, sub, withAlpha(0x3DA5FF, a), 1);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -7085,6 +5949,7 @@ int codeOfChoice(int index) {
 bool g_autoStart = false, g_autoDone = false;
 double g_autoSince = -1;
 void drawPicker();
+namespace ws { void tick(); }  // v0.13.6: workshop.inc, below
 void KEROSENE_CALL onTick(void*, double dt) {
     g_now += dt;
     g_heartbeat = GetTickCount();
@@ -7101,6 +5966,9 @@ void KEROSENE_CALL onTick(void*, double dt) {
         if (e.tick) e.tick(dt);
         ++k;
     }
+    if (g_gravOn) gravTick(dt);  // chaos.gravity (v0.14.0)
+    luapk::runTicks(dt);  // v0.14.5: the helpers' machinery that runs every frame
+    luapk::metaTick();
     if (g_autoStart && !g_autoDone) {  // Start Chaos Mode on Game Load: 5 s after you're in the game and the screen is up
         if (exists(self()) && !CAM::IS_SCREEN_FADED_OUT()) {
             if (g_autoSince < 0) g_autoSince = g_now;
@@ -7114,6 +5982,7 @@ void KEROSENE_CALL onTick(void*, double dt) {
         }
     }
     luapk::tick();  // v0.12.0: Lua effects waiting (chaos.wait, spawns) go on
+    ws::tick();     // v0.13.6: a Workshop download that finished
     reloadTick();  // v0.12.6: Reload Effects, once nothing of a pack is still running
     if (g_fly.on) flyTick(dt);
     if (!g_falling.empty()) fallTick();
@@ -7123,8 +5992,12 @@ void KEROSENE_CALL onTick(void*, double dt) {
     whoTick();
     bombTick();
     kickTick();
-    for (int r : g_reveal)
-        if (r >= 0) g_recent.push_back({r, g_now});
+    for (const auto& r : g_reveal) {  // v0.14.3: the line the fake started as is replaced, not added to
+        if (r.first < 0) continue;
+        auto it = std::find_if(g_recent.rbegin(), g_recent.rend(), [&](const Recent& x) { return r.second >= 0 && x.owner == r.second; });
+        if (it != g_recent.rend()) { it->idx = r.first; it->at = g_now; }
+        else g_recent.push_back({r.first, g_now, r.second});
+    }
     g_reveal.clear();
     toughTick();
     guardTick();
@@ -7134,7 +6007,6 @@ void KEROSENE_CALL onTick(void*, double dt) {
     safeTick();
     throwTick();
     if (g_ko.on) koTick();
-    ridersTick();
     furryStarsTick();
     sizeAfterTick();
     tanksTick();
@@ -7307,7 +6179,8 @@ void KEROSENE_CALL onHkMenu(void*, int32_t v) {
 }
 void KEROSENE_CALL onHkList(void*, int32_t v) { g_hkList = v; }
 void KEROSENE_CALL onAutoStart(void*, int32_t v) { g_autoStart = v != 0; }
-void KEROSENE_CALL onCredit(void*, int32_t v) { menu::g_credit = v != 0; }
+void KEROSENE_CALL onSplash(void*, int32_t v) { menu::g_splashOn = v != 0; }
+void KEROSENE_CALL onVersionInfo(void*, char* out, uint32_t n);  // below kVersion
 void KEROSENE_CALL onVoteChange(void*, int32_t v) { g_voteChange = v != 0; }
 void KEROSENE_CALL onCatWeight(void* user, int32_t v) { g_catWeight[size_t(reinterpret_cast<intptr_t>(user))] = std::max(0, std::min(10, int(v))); }
 void KEROSENE_CALL onPick(void*, int32_t v) { g_pick = v; }
@@ -7396,6 +6269,8 @@ KeroItem g_pickItem = 0;  // the main page's Effect list (Trigger Selected Effec
 std::vector<std::string> g_cats, g_packNames;  // the categories and packs, in the order the effects have them, built-in first
 void buildEffectRows();
 void KEROSENE_CALL onReloadEffects(void*);
+constexpr const char* kVersion = "0.14.5";  // v0.13.6: here so the update check (workshop.inc) can read it
+#include "workshop.inc"  // v0.13.6: browsing and installing packs from the Chaos VI Workshop
 bool g_pickerOpen = false;
 double g_pickerClosedAt = -1;  // the game's keyboard stays blocked a moment after closing, so Esc doesn't pause it
 std::string g_pickerSearch;
@@ -7615,7 +6490,7 @@ void drawPicker() {
 
 void KEROSENE_CALL onRunning(void*, char* out, uint32_t cap) { snprintf(out, cap, "%d", int(g_active.size())); }
 
-constexpr const char* kVersion = "0.13.5";
+void KEROSENE_CALL onVersionInfo(void*, char* out, uint32_t n) { snprintf(out, n, "%s", kVersion); }
 
 // Everything set up once, on the UI fiber's first frame (the game is running by then).
 void setup() {
@@ -7657,7 +6532,6 @@ void setup() {
     if (!g_nearbyOk) logLine("chaos: nearby ped/vehicle natives missing; effects that need them are skipped");
 
     const char* from = menu::loadSaved();
-    quarryLoad();
     snprintf(msg, sizeof msg, "Chaos VI %s: settings from %s; Ctrl+L starts/stops Chaos Mode, Ctrl+. opens the menu, Ctrl+, the effect list (by default: Settings > Hotkeys)", kVersion, from ? from : "defaults");
     logLine(msg);
 
@@ -7720,6 +6594,12 @@ void setup() {
         menu::add_header(set, "Start");
         menu::item_set_saved(menu::add_toggle(set, "Start Chaos Mode on Game Load", "Chaos Mode starts by itself 5 s after you're in the "
             "game, every time it loads. Off: it waits for its hotkey or the menu.", 0, onAutoStart, nullptr), 1);
+        menu::add_header(set, "Sounds");
+        menu::item_set_saved(menu::add_toggle(set, "Activation Sounds", "A sound each time an effect starts: the effect's own, if its "
+            "pack gave it one, or else your own sound, saved as mods\\ChaosVI\\sounds\\activate.mp3 (or .ogg, .wav, .flac). "
+            "Each effect's own sound can be switched off under Choose Effects. Switching it on plays the sound.", 1, onActSound, nullptr), 1);
+        menu::item_set_saved(menu::add_int(set, "Sound Volume", "How loud the activation sounds are. Changing it plays the sound.", 80, 0, 100, 10, "%d%%", onSoundVol,
+            nullptr), 1);
         menu::add_header(set, "Voting");
         {
             bool has = false;
@@ -7747,24 +6627,21 @@ void setup() {
             "adds up. On: their last one counts, so they can change their mind. Off: only their first counts.", 1, onVoteChange, nullptr), 1);
         const KeroMenu dev = menu::menu_create("Chaos VI Developer Options");
         menu::add_header(set, "More");
-        menu::add_link(set, "Developer Options", "Reloading effect packs while the game runs, and the credit.", dev);
-        {
-            bool moved = false;
-            std::string old;
-            // v0.12.7: renamed "Show Ghostdudes Credit on Splash Screen"; the value from either older name carries over
-            for (const auto& kv : menu::g_ini) {
-                if (kv.first == "Chaos VI Developer Options/Show Ghostdudes Credit on Splash Screen") moved = true;
-                if (kv.first == "Chaos VI Settings/Show Credit" || kv.first == "Chaos VI Developer Options/Show Credit") old = kv.second;
-            }
-            if (!moved && !old.empty()) menu::g_ini.emplace_back("Chaos VI Developer Options/Show Ghostdudes Credit on Splash Screen", old);
-        }
+        menu::add_link(set, "Developer Options", "Reloading effect packs, the splash screen, checking for updates and the version.", dev);
         menu::add_header(dev, "Effect Packs");
         menu::add_action(dev, "Reload Effects", "Loads every effect pack again (mods\\ChaosVI\\effects), so new or changed packs "
             "work without restarting the game. Running effects are stopped first and a vote is called off. Your weights are kept.",
             onReloadEffects, nullptr);
         menu::add_header(dev, "Menu");
-        menu::item_set_saved(menu::add_toggle(dev, "Show Ghostdudes Credit on Splash Screen", "\"by Ghostdudes\" under \"Chaos VI\" on the splash when Chaos Mode comes on.", 1,
-            onCredit, nullptr), 1);
+        menu::item_set_saved(menu::add_toggle(dev, "Show Splash Screen", "The \"Chaos VI by Ghostdudes\" splash when Chaos Mode comes on.", 1,
+            onSplash, nullptr), 1);
+        menu::add_header(dev, "Updates");
+        menu::add_action(dev, "Check for Updates", "Asks GitHub for the newest Chaos VI release (github.com/Ghostdudes/Chaos-VI/releases) "
+            "and says whether it's newer than yours. Nothing is downloaded or installed.", ws::onCheckUpdates, nullptr);
+        menu::add_info(dev, "Latest Release", "What the last check found. Downloads are on github.com/Ghostdudes/Chaos-VI/releases.",
+            ws::onLatest, nullptr);
+        menu::add_header(dev, "About");
+        menu::add_info(dev, "Version", "The Chaos VI you're running.", onVersionInfo, nullptr);
     }
 
     menu::add_header(page, "Timing");
@@ -7831,6 +6708,7 @@ void setup() {
     const KeroMenu byPack = menu::menu_create("Chaos VI Effects by Pack");
     menu::add_link(page, "Effects by Pack", "The same effects and weights, grouped by the pack they come from (Chaos VI: the built-in "
         "ones). A change here is a change on Choose Effects too.", byPack);
+    ws::setup(page);  // v0.13.6
     static std::vector<const char*> names;
     names.clear();
     for (int i = 0; i < kCount; ++i) names.push_back(kEffects[size_t(i)].name);
@@ -7849,6 +6727,8 @@ void setup() {
 void buildEffectRows() {
     const KeroMenu effects = g_effectsPage, byPack = g_byPackPage;
     g_weightRow.assign(size_t(kCount), 0);
+    g_soundRow.assign(size_t(kCount), 0);
+    g_fxSound.assign(size_t(kCount), 1);
     // One header per category, in the order they first appear (v0.10.15: rows of a category placed elsewhere in the table
     // no longer start a second header).
     std::vector<std::string> cats;
@@ -7883,6 +6763,15 @@ void buildEffectRows() {
                                              reinterpret_cast<void*>(intptr_t(i)));
             g_weightRow[size_t(i)] = t;
             menu::item_set_saved(t, 1);
+            for (const PackFx& p : g_packFx)  // v0.14.5: an effect with its own sound gets a Sound row under it
+                if (p.idx == i && !p.sound.empty()) {
+                    const std::string label = std::string(kEffects[i].name) + ": Sound";
+                    const KeroItem st = menu::add_toggle(effects, label.c_str(), "This effect's own sound when it starts. Off: it plays "
+                        "the default activation sound instead, like any other effect (Chaos VI Settings > Sounds). Switching it on plays it.", 1, onFxSound,
+                        reinterpret_cast<void*>(intptr_t(i)));
+                    g_soundRow[size_t(i)] = st;
+                    menu::item_set_saved(st, 1);
+                }
         }
     }
     // Effects by Pack (v0.11.2): the same weights, one header per pack, built-in first; not saved here (the rows on Choose
@@ -7897,6 +6786,15 @@ void buildEffectRows() {
         const std::string head = (pk == "Chaos VI" ? std::string("Chaos VI (built in)") : pk) + ": " + std::to_string(count) +
                                  (count == 1 ? " effect" : " effects");
         menu::add_header_note(byPack, head.c_str(), "Weight");
+        // v0.13.6: the pack's pack.json, if it has one: who made it and what it is, on a row of its own
+        if (const PackInfo* pi = packInfoNamed(pk)) {
+            if (!pi->author.empty() || !pi->description.empty() || !pi->version.empty()) {
+                const std::string who = pi->author.empty() ? std::string("About this pack") : "by " + pi->author;
+                std::string about = pi->description.empty() ? std::string("No description.") : pi->description;
+                if (!pi->link.empty()) about += "  " + pi->link;
+                menu::add_info(byPack, who.c_str(), about.c_str(), onPackVersion, reinterpret_cast<void*>(intptr_t(pi - g_packInfo.data())));
+            }
+        }
         for (const std::string& cat : cats)
             for (int i = 0; i < kCount; ++i) {
                 if (pk != packOf(i) || cat != kEffects[size_t(i)].category) continue;
@@ -7936,19 +6834,12 @@ void reloadTick() {
         return;
     }
     g_reloadWanted = false;
-    const int builtIn = int(sizeof kBuiltIn / sizeof *kBuiltIn);
+    const int builtIn = kBuiltInCount;
     kEffects.resize(size_t(builtIn));
     kCount = builtIn;
     g_packFx.clear();
+    g_packInfo.clear();
     luapk::unload();
-    int stuck = 0;
-    for (HMODULE h : g_packMods) {
-        wchar_t path[MAX_PATH] = L"";
-        GetModuleFileNameW(h, path, MAX_PATH);
-        FreeLibrary(h);
-        if (path[0] && GetModuleHandleW(path)) ++stuck;
-    }
-    g_packMods.clear();
     loadPacks();
     luapk::load();
     g_enabled.resize(size_t(kCount), 1);
@@ -7964,8 +6855,7 @@ void reloadTick() {
     g_pickerCat = g_pickerPack = 0;
     g_pickerCache.count = -1;
     char m[200];
-    snprintf(m, sizeof m, "Chaos VI: effects reloaded: %d in all, %d from packs%s", kCount, kCount - builtIn,
-             stuck ? " (a rebuilt C++ pack needs a game restart)" : "");
+    snprintf(m, sizeof m, "Chaos VI: effects reloaded: %d in all", kCount);
     notify(m);
     logLine(m);
 }
