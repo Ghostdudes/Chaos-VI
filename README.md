@@ -28,7 +28,8 @@ Download the latest build from [Releases](https://github.com/Ghostdudes/Chaos-VI
 - **Workshop:** browse, install and update Lua packs other people shared, from the
   [Chaos VI Workshop](https://github.com/Ghostdudes/Chaos-VI-Workshop), right in the menu.
 - **Activation sounds:** play a sound each time an effect starts. Drop your own in as
-  `mods\ChaosVI\sounds\activate.mp3` (or `.ogg`, `.wav`, `.flac`), and packs can give each effect a sound of its own.
+  `mods\ChaosVI\sounds\activate.mp3` (or `.ogg`, `.wav`, `.flac`). A sound named like an effect's `.lua` file is that
+  effect's own sound, so packs can be just sounds for other packs' effects.
 - **Settings:** the menu, remappable hotkeys, and start on game load.
 
 ## Install
@@ -95,7 +96,7 @@ switches that effect off, so they're safe to share. Start from [`PackSDK/Lua`](P
 
 Chaos VI's own effects are a Lua pack too, one file per effect, in
 [`ChaosVI/effects/Chaos VI`](ChaosVI/effects/Chaos%20VI). They're the best examples there are. An effect can also
-play its own sound (`sound = "boom.ogg"`, a file in the pack's folder).
+play its own sound: a sound file named like its `.lua` file (`boom.lua` plays `boom.ogg`), in its pack or any other.
 
 A Lua effect is one small file:
 

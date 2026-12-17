@@ -100,7 +100,6 @@ chaos.effect{
     startsOff = false,             -- true: off until the player gives it a weight (optional)
     conflict = "jumping",          -- effects with the same conflict name never run at once (optional);
                                    -- some names are shared with Chaos VI's own effects (see below)
-    sound = "hop.ogg",             -- played when it starts: a file in this pack's folder (optional, see below)
 
     usable = function() return true end,   -- can it start right now? (optional)
     start = function() end,        -- when it starts
@@ -112,13 +111,15 @@ chaos.effect{
 An effect needs a `start` or a `tick`. "short" and "long" last as long as the menu's Short and Long Effect Time;
 "meta" effects are Chaos VI's own meta effects and use Meta Effect Length.
 
-**Sounds.** `sound` names an `.mp3`, `.ogg`, `.wav` or `.flac` file in the pack's folder (a subfolder works too in your
-own packs, as `"sounds/hop.ogg"`; Workshop packs keep everything in one folder). It plays when the effect starts, if
-the player has Activation Sounds on; each effect with a sound also gets its own Sound switch under Choose Effects.
-Effects without one play the player's own activation sound, if they've set one (`mods\ChaosVI\sounds\activate.mp3`).
-A sound that's missing or of another kind is noted in ViceHook.log and the effect plays the default instead. Only use
-sounds you have the right to share: your own, or ones whose licence allows it, never sounds taken from games, films or
-music. Example Lua's Heal Me has one.
+**Sounds.** An effect's sound is the `.mp3`, `.ogg`, `.wav` or `.flac` file with the same name as its `.lua` file:
+`everyone_hops.lua` plays `everyone_hops.ogg`. Chaos VI looks in the effect's own pack folder first, then in every other
+pack folder, so a pack can be nothing but sounds (and a `pack.json`) that give other packs' effects their sounds. Chaos
+VI's own effects work the same way: `launch_traffic.ogg` in any pack folder gives Launch Traffic a sound. Effects in one
+`.lua` file share its sound. It plays when the effect starts, if the player has Activation Sounds on; each effect with a
+sound also gets its own Sound switch under Choose Effects. Effects without one play the player's own activation sound,
+if they've set one (`mods\ChaosVI\sounds\activate.mp3`). Only use sounds you have the right to share: your own, or
+ones whose licence allows it, never sounds taken from games, films or music. Example Lua's Heal Me has one
+(`heal_me.ogg`).
 
 ## Game commands
 

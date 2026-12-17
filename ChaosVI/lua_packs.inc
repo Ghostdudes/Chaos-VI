@@ -855,36 +855,56 @@ int cEffect(lua_State* s);
 // ---- loading ----
 std::string g_pack;
 std::wstring g_folder;  // v0.14.5: the folder of the pack being loaded (its effects' sounds are in it)
-// An effect's sound (v0.14.5): a file in its pack's folder (a subfolder is fine), .mp3, .ogg, .wav or .flac. Its full
-// path, or empty (and a line in the log) if the name isn't allowed or the file isn't there.
-std::wstring soundPath(const char* name, const char* effect) {
-    if (!name || !*name) return L"";
-    const std::string n = name;
-    const size_t dot = n.find_last_of('.');
-    const std::string ext = dot == std::string::npos ? "" : n.substr(dot + 1);
-    bool ok = n.size() <= 120 && n.find("..") == std::string::npos && n.find(':') == std::string::npos && n[0] != '/' && n[0] != '\\' &&
-              (_stricmp(ext.c_str(), "mp3") == 0 || _stricmp(ext.c_str(), "ogg") == 0 || _stricmp(ext.c_str(), "wav") == 0 ||
-               _stricmp(ext.c_str(), "flac") == 0);
-    std::wstring path;
-    if (ok) {
-        wchar_t w[MAX_PATH];
-        ok = MultiByteToWideChar(CP_UTF8, 0, n.c_str(), -1, w, MAX_PATH) > 0;
-        if (ok) {
-            path = g_folder + w;
-            for (wchar_t& c : path)
-                if (c == L'/') c = L'\\';
-            const DWORD a = GetFileAttributesW(path.c_str());
-            ok = a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+std::wstring g_stem;    // v0.14.6: the name of the .lua file being loaded, without .lua (its effects' sounds share it)
+std::wstring lowerW(std::wstring s) {
+    for (wchar_t& c : s) c = wchar_t(towlower(c));
+    return s;
+}
+void matchSounds(const std::wstring& root, const std::vector<std::wstring>& folders) {
+    static const wchar_t* const kExt[] = {L".mp3", L".ogg", L".wav", L".flac"};
+    std::vector<std::pair<std::wstring, std::map<std::wstring, std::wstring>>> found;  // folder -> (name -> path)
+    int files = 0;
+    for (const std::wstring& name : folders) {
+        const std::wstring folder = root + name + L"\\";
+        std::map<std::wstring, std::wstring> in;
+        WIN32_FIND_DATAW f;
+        HANDLE h = FindFirstFileW((folder + L"*").c_str(), &f);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                const std::wstring n = lowerW(f.cFileName);
+                for (size_t e = 0; e < 4; ++e) {
+                    const size_t len = wcslen(kExt[e]);
+                    if (n.size() > len && n.compare(n.size() - len, len, kExt[e]) == 0) {
+                        in.emplace(n.substr(0, n.size() - len), folder + f.cFileName);  // the first of two (song.mp3, song.ogg) wins
+                        ++files;
+                        break;
+                    }
+                }
+            } while (FindNextFileW(h, &f));
+            FindClose(h);
         }
+        found.emplace_back(lowerW(folder), std::move(in));
     }
-    if (!ok) {
-        char m[300];
-        snprintf(m, sizeof m, "chaos: lua: effect %s: sound \"%s\" isn't an .mp3, .ogg, .wav or .flac file in its pack's folder; it plays the default sound",
-                 effect ? effect : "?", name);
+    int own = 0, other = 0;
+    for (PackFx& p : g_packFx) {
+        p.sound.clear();
+        if (p.lua < 0 || p.stem.empty()) continue;
+        const std::wstring key = lowerW(p.stem), mine = lowerW(p.folder);
+        for (const auto& fd : found)
+            if (fd.first == mine)
+                if (auto it = fd.second.find(key); it != fd.second.end()) { p.sound = it->second; ++own; }
+        if (!p.sound.empty()) continue;
+        for (const auto& fd : found)
+            if (fd.first != mine)
+                if (auto it = fd.second.find(key); it != fd.second.end()) { p.sound = it->second; ++other; break; }
+    }
+    if (files) {
+        char m[160];
+        snprintf(m, sizeof m, "chaos: sounds: %d sound file%s in the pack folders; effects with a sound from their own pack: %d, from another pack: %d",
+                 files, files == 1 ? "" : "s", own, other);
         logLine(m);
-        return L"";
     }
-    return path;
 }
 const char* optStr(lua_State* s, int t, const char* k, const char* dflt) {
     lua_getfield(s, t, k);
@@ -911,7 +931,6 @@ int cEffect(lua_State* s) {
     d.category = optStr(s, 1, "category", nullptr);
     d.desc = optStr(s, 1, "desc", nullptr);
     d.conflict = optStr(s, 1, "conflict", nullptr);
-    d.sound = optStr(s, 1, "sound", nullptr);
     const char* type = optStr(s, 1, "type", "instant");
     const std::string t = type ? type : "";
     d.length = t == "instant" ? CHAOS_INSTANT : t == "short" ? CHAOS_SHORT : t == "long" ? CHAOS_LONG : t == "meta" ? CHAOS_META : -1;
@@ -937,7 +956,8 @@ int cEffect(lua_State* s) {
     }
     fx.packN = before;
     g_packFx[size_t(before)].lua = int(g_fx.size());
-    g_packFx[size_t(before)].sound = soundPath(d.sound, d.name);
+    g_packFx[size_t(before)].stem = g_stem;
+    g_packFx[size_t(before)].folder = g_folder;
     g_fx.push_back(fx);
     lua_pushboolean(s, 1);
     return 1;
@@ -1106,6 +1126,7 @@ void load() {
             fclose(fp);
             g_pack = packName;
             g_folder = folder;
+            g_stem = w.size() > 4 ? w.substr(0, w.size() - 4) : w;
             g_loadingPack = packNameFor(folder, packName);
             g_file = std::string(packName) + "/" + file;
             const int had = kCount;
@@ -1132,6 +1153,7 @@ void load() {
     }
     g_loadingPack.clear();
     g_file = "(running)";
+    matchSounds(root, folders);
     if (files) {
         char m[160];
         snprintf(m, sizeof m, "chaos: lua: %d effects from %d file%s (Lua 5.4.7)", kCount - before, files, files == 1 ? "" : "s");

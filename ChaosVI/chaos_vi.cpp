@@ -40,7 +40,6 @@ struct ChaosEffect {
     const char* conflict;  // effects with the same conflict name never run at once
     int weight;            // 1-10 (0: 5)
     int startsOff;         // off (weight 0) until turned on in the menu
-    const char* sound;     // v0.14.5: a sound file in the pack's folder, played when it starts (null: the default sound)
 };
 extern "C" int cvi_audio_play(const wchar_t* path, float volume);  // audio_impl.c (v0.14.5)
 extern "C" void cvi_audio_stop_all(void);
@@ -2184,18 +2183,59 @@ void KEROSENE_CALL whoBackJob(void*) {
         logLine("chaos: Who Am I?: over (your character isn't the one you control now: nothing put back)");
         return;
     }
-    auto putBack = [&p, &before] {
+    std::string fails;
+    auto putBack = [&p, &before, &fails] {
         std::vector<looks::Piece> now;
         looks::worn(p, &now);
         int n = 0;
         for (const looks::Piece& x : before) {
             if (std::any_of(now.begin(), now.end(), [&x](const looks::Piece& y) { return y.item == x.item; })) continue;
             const char* why = "";
-            if (x.keyed ? looks::wearKey(p, x.lo, x.hi) : looks::wearItem(p, x.item, &why)) ++n;
+            bool ok = x.keyed ? looks::wearKey(p, x.lo, x.hi) : looks::wearItem(p, x.item, &why);
+            if (!ok && x.keyed && x.item) ok = looks::wearItem(p, x.item, &why);  // its key didn't take: by item
+            if (ok) ++n;
+            else if (fails.size() < 600 && looks::bodyOrHair(x.cat)) {
+                char f[80];
+                snprintf(f, sizeof f, " %08X (category %08X): %s;", x.item, x.cat, why[0] ? why : x.keyed ? "its key didn't take" : "?");
+                fails += f;
+            }
             if (!exists(p)) break;
         }
         return n;
     };
+    auto missingBody = [&p, &before](std::vector<uint32_t>* cats) {
+        std::vector<looks::Piece> now;
+        int n = 0;
+        if (cats) cats->clear();
+        if (!looks::worn(p, &now)) return -1;
+        for (const looks::Piece& x : before)
+            if (looks::bodyOrHair(x.cat) && std::none_of(now.begin(), now.end(), [&x](const looks::Piece& y) { return y.item == x.item; })) {
+                ++n;
+                if (cats && std::find(cats->begin(), cats->end(), x.cat) == cats->end()) cats->push_back(x.cat);
+            }
+        // and the look's own body/hair pieces in places he had nothing (a beard he never had)
+        for (const looks::Piece& x : now)
+            if (looks::bodyOrHair(x.cat) && std::none_of(before.begin(), before.end(), [&x](const looks::Piece& y) { return y.cat == x.cat; }) &&
+                cats && std::find(cats->begin(), cats->end(), x.cat) == cats->end())
+                cats->push_back(x.cat);
+        return n;
+    };
+    // 1. the look's head/body/hair off where it differs from what he had
+    std::vector<uint32_t> bodyCats;
+    missingBody(&bodyCats);
+    {
+        std::vector<looks::Piece> now;
+        if (looks::worn(p, &now))
+            for (const looks::Piece& x : now)
+                if (looks::bodyOrHair(x.cat) && std::none_of(before.begin(), before.end(), [&x](const looks::Piece& y) { return y.item == x.item; }) &&
+                    std::find(bodyCats.begin(), bodyCats.end(), x.cat) == bodyCats.end())
+                    bodyCats.push_back(x.cat);
+    }
+    if (!bodyCats.empty()) {
+        looks::takeOff(p, bodyCats);
+        WAIT(150);
+    }
+    // 2. his own pieces back
     int back = putBack();
     std::vector<looks::Piece> now;
     std::vector<uint32_t> extra;
@@ -2205,19 +2245,29 @@ void KEROSENE_CALL whoBackJob(void*) {
                 std::find(extra.begin(), extra.end(), x.cat) == extra.end())
                 extra.push_back(x.cat);
     if (!extra.empty()) looks::takeOff(p, extra);
-    int missing = 0;
-    if (looks::worn(p, &now))
-        for (const looks::Piece& x : before)
-            if (looks::bodyOrHair(x.cat) && std::none_of(now.begin(), now.end(), [&x](const looks::Piece& y) { return y.item == x.item; })) ++missing;
+    WAIT(250);
+    back += putBack();  // the game can take a moment: once more for anything that didn't land
+    int missing = missingBody(nullptr);
+    // 3. still missing: his model's default look, then his own pieces over it
     bool rebuilt = false;
-    if (missing) {
-        const char* why = "";
-        rebuilt = looks::wearFrom(p, vh::invoke<uint64_t>(kGetEntityModel, p), 0, &why);
-        if (rebuilt) back += putBack();
+    const char* rebuildWhy = "";
+    if (missing > 0) {
+        rebuilt = looks::wearFrom(p, vh::invoke<uint64_t>(kGetEntityModel, p), 0, &rebuildWhy);
+        if (rebuilt) {
+            WAIT(250);
+            std::vector<uint32_t> cats;
+            missingBody(&cats);
+            if (!cats.empty()) looks::takeOff(p, cats);
+            back += putBack();
+            missing = missingBody(nullptr);
+        }
     }
-    char m[200];
-    snprintf(m, sizeof m, "chaos: Who Am I?: over: %d of your pieces back on, %d of the look's clothing places off%s", back, int(extra.size()),
-             missing ? (rebuilt ? "; your head/body from your own model's look" : "; your head/body didn't all come back") : "");
+    char m[900];
+    snprintf(m, sizeof m, "chaos: Who Am I?: over: %d of your pieces back on, %d of the look's head/body/hair places and %d clothing places off%s%s%s%s%s",
+             back, int(bodyCats.size()), int(extra.size()),
+             missing > 0 ? "; still missing " : "", missing > 0 ? std::to_string(missing).c_str() : "",
+             missing > 0 ? (rebuilt ? " after the default look" : (std::string(" (default look: ") + (rebuildWhy[0] ? rebuildWhy : "?") + ")").c_str()) : "",
+             fails.empty() ? "" : "; failed:", fails.c_str());
     logLine(m);
 }
 void whoStop() {
@@ -4743,7 +4793,8 @@ struct PackFx {
     int idx = -1;  // in kEffects
     bool dead = false;
     int lua = -1;  // v0.12.0: an effect from a Lua file (lua_packs.inc): its functions in luapk::g_fx
-    std::wstring sound;  // v0.14.5: its own sound's full path, checked when it loaded (empty: none)
+    std::wstring sound;  // v0.14.6: its sound's full path: the sound file named like its .lua file (luapk::matchSounds)
+    std::wstring stem, folder;  // the .lua file it came from (without .lua) and its pack's folder
 };
 std::vector<PackFx> g_packFx;
 void luaStart(int n);
@@ -6269,7 +6320,7 @@ KeroItem g_pickItem = 0;  // the main page's Effect list (Trigger Selected Effec
 std::vector<std::string> g_cats, g_packNames;  // the categories and packs, in the order the effects have them, built-in first
 void buildEffectRows();
 void KEROSENE_CALL onReloadEffects(void*);
-constexpr const char* kVersion = "0.14.5";  // v0.13.6: here so the update check (workshop.inc) can read it
+constexpr const char* kVersion = "0.14.6";  // v0.13.6: here so the update check (workshop.inc) can read it
 #include "workshop.inc"  // v0.13.6: browsing and installing packs from the Chaos VI Workshop
 bool g_pickerOpen = false;
 double g_pickerClosedAt = -1;  // the game's keyboard stays blocked a moment after closing, so Esc doesn't pause it
@@ -6595,8 +6646,8 @@ void setup() {
         menu::item_set_saved(menu::add_toggle(set, "Start Chaos Mode on Game Load", "Chaos Mode starts by itself 5 s after you're in the "
             "game, every time it loads. Off: it waits for its hotkey or the menu.", 0, onAutoStart, nullptr), 1);
         menu::add_header(set, "Sounds");
-        menu::item_set_saved(menu::add_toggle(set, "Activation Sounds", "A sound each time an effect starts: the effect's own, if its "
-            "pack gave it one, or else your own sound, saved as mods\\ChaosVI\\sounds\\activate.mp3 (or .ogg, .wav, .flac). "
+        menu::item_set_saved(menu::add_toggle(set, "Activation Sounds", "A sound each time an effect starts: the effect's own, if a "
+            "pack has one for it (a sound file named like its .lua file), or else your own sound, saved as mods\\ChaosVI\\sounds\\activate.mp3 (or .ogg, .wav, .flac). "
             "Each effect's own sound can be switched off under Choose Effects. Switching it on plays the sound.", 1, onActSound, nullptr), 1);
         menu::item_set_saved(menu::add_int(set, "Sound Volume", "How loud the activation sounds are. Changing it plays the sound.", 80, 0, 100, 10, "%d%%", onSoundVol,
             nullptr), 1);
