@@ -98,10 +98,7 @@ chaos.effect{
     desc = "Everyone near you jumps.",   -- one line for the menu (optional)
     weight = 5,                    -- 1-10, how often it comes up (optional, 5 by default)
     startsOff = false,             -- true: off until the player gives it a weight (optional)
-    conflict = "jumping",          -- effects with the same conflict name never run at once (optional);
-                                   -- some names are shared with Chaos VI's own effects (see below)
 
-    usable = function() return true end,   -- can it start right now? (optional)
     start = function() end,        -- when it starts
     tick = function(dt) end,       -- every frame while it lasts (short, long, meta); dt = seconds since last frame
     stop = function() end,         -- when it ends (short, long, meta)
@@ -110,6 +107,11 @@ chaos.effect{
 
 An effect needs a `start` or a `tick`. "short" and "long" last as long as the menu's Short and Long Effect Time;
 "meta" effects are Chaos VI's own meta effects and use Meta Effect Length.
+
+**Effects just run.** As in Chaos Mod V, there's no "can it start now?" check and no list of effects that can't run
+together: a chosen effect always starts, alongside whatever else is running. If the game can't do it right now (no
+vehicle to work on, a cutscene), nothing happens. A timed effect that comes up again while it's still running has its
+timer restarted. `usable` and `conflict` lines from packs written for earlier versions are ignored.
 
 **Sounds.** An effect's sound is the `.mp3`, `.ogg`, `.wav` or `.flac` file with the same name as its `.lua` file:
 `everyone_hops.lua` plays `everyone_hops.ogg`. Chaos VI looks in the effect's own pack folder first, then in every other
@@ -138,29 +140,6 @@ The list, with each command's arguments, is `natives.h` (in the Pack SDK: `viceh
 A command the game doesn't like may fault inside the game: that's caught, and becomes a Lua error.
 
 
-## Conflict names shared with Chaos VI
-
-Any conflict name works between your own effects. These names are also the ones Chaos VI's own effects use, so an
-effect with one of them never runs at the same time as the built-in effects that share it:
-
-| Name | Never runs with |
-|---|---|
-| `player size` | Little Fella, Huge Player, Everyone Is Small, Everyone Is Huge |
-| `game speed` | Slow Motion, Bullet Time, Superhot |
-| `gravity` | Low Gravity, Zero Gravity |
-| `weather` | Thunderstorm, Hurricane, Pea Soup, Sandstorm |
-| `clock` | Time Lapse |
-| `float` | Anti-Gravity Zone |
-| `peds` | Everyone Hates You, Peds Riot, Everyone Flees, Dance Party |
-| `player visibility` | Invisible |
-| `god mode` | God Mode |
-| `vehicle exit` | effects that take you out of or put you in a vehicle: Ejector Seat, Locked In, Remove Current Vehicle, Take a Piss... |
-| `body swap` | Animal Planet, Suspect Is a Furry, Who Am I? |
-| `camera` | First Person |
-| `head` | Big Head Mode, Small Head Mode |
-| `chaos speed` | 2x, 5x and 0.5x Chaos Speed |
-| `effect duration` | 2x and 0.5x Effect Duration |
-| `effect count` | Combo Time, Double Combo Time, No Chaos |
 ## The `chaos` helpers
 
 | Helper | What it does |
@@ -188,7 +167,7 @@ effect with one of them never runs at the same time as the built-in effects that
 | `chaos.mover()` | your vehicle if you're in one, else you |
 | `chaos.pedsWide(radius, max)` | people further out than `nearbyPeds` reaches: yours plus the ones the people around you know of (defaults 100 m, 60) |
 | `chaos.vehiclesWide(radius, max)` | the same for vehicles; not yours |
-| `chaos.canScan()` | true if the nearby lists work in this game build (use it in `usable`) |
+| `chaos.canScan()` | true if the nearby lists work in this game build |
 | `chaos.setWeather(name)` | weather now and kept, e.g. `"am_thunder_storm"`; `chaos.clearWeather()` gives the game its own back |
 | `chaos.gravity(share)` | gravity at a share of normal (0-1) for you and the vehicles near you, with a safe landing; `chaos.gravity(1)` is normal again |
 | `chaos.canScale()` | true if the game's ped scale can be used (this game build) |
@@ -202,8 +181,9 @@ effect with one of them never runs at the same time as the built-in effects that
 | `chaos.reveal(name)` | the line this effect shows in the effect list now shows that effect's name instead (the fakes: "Teleport to Dawson Dam" becomes "Fake Teleport") |
 | `chaos.save(key, value)` | keeps a value for your pack between sessions (saving nil removes it); `chaos.load(key)` reads it back, as text, or nil |
 
-The rest are the machinery behind Chaos VI's own effects, there for any pack to use. A `can...` helper says whether it
-can happen now (use it in `usable`). The ones that run until you switch them off are switched off by Clean Up Chaos too.
+The rest are the machinery behind Chaos VI's own effects, there for any pack to use. A `can...` helper says whether the
+game can do it right now, if your effect wants to ask. The ones that run until you switch them off are switched off by
+Clean Up Chaos too.
 
 | Helper | What it does |
 |---|---|
@@ -249,7 +229,7 @@ another pack's values. Use `tonumber` on a number you saved.
 `stop` didn't get to it.
 
 **Waiting.** `chaos.wait` and the spawn helpers only work in `start`, `stop` and `chaos.run`. They don't work in
-`tick` or `usable`, which have to finish within the frame.
+`tick`, which has to finish within the frame.
 
 ## What a pack can't do
 
@@ -260,8 +240,10 @@ Packs are safe to share and to run:
 - a call that runs longer than a quarter of a second (an endless loop) is stopped with an error;
 - all packs together can use up to 128 MB.
 
-If an effect's script hits an error, that effect is switched off until the game restarts, and the error goes to
-ViceHook.log with the file and line. The game and every other effect carry on.
+If an effect's script hits an error, the error goes to ViceHook.log with the file and line (its first 3), and that run
+of the effect does nothing more: an error in `tick` stops its ticks until it next starts. It still comes up again
+later, since an error can just mean the moment was wrong (no vehicle to work on). The game and every other effect carry
+on.
 
 ## The example
 
@@ -273,8 +255,8 @@ ViceHook.log with the file and line. The game and every other effect carry on.
 | Heal Me | calling game commands |
 | Bouncy Vehicles | keeping state for each vehicle between frames, and noticing a hit (a touch plus a jolt) to throw it away from it |
 | Explosion | blowing you (and your vehicle) up |
-| Surprise BMX | spawning, and `usable` |
-| Wobbly Size | the game's ped scale (`chaos.setScale`), and `conflict = "player size"` |
+| Surprise BMX | spawning |
+| Wobbly Size | the game's ped scale (`chaos.setScale`) |
 | Remember This Spot, Back To That Spot | keeping a value between sessions (`chaos.save`, `chaos.load`) |
 
 Chaos VI's own effects, in `effects\Chaos VI\`, are examples too.

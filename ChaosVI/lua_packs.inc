@@ -962,11 +962,18 @@ int cEffect(lua_State* s) {
     lua_pushboolean(s, 1);
     return 1;
 }
+// v0.14.7: an error no longer switches the effect off until the game restarts. Effects just run (no "can it start
+// now?" check, as in Chaos Mod V), so an error can just mean the moment was wrong (no vehicle to work on): that run does
+// nothing more (an error in its tick stops its ticks until it next starts). The first 3 errors of each are logged.
 void fault(int fx, const char* where, const char* msg) {
-    char m[600];
-    snprintf(m, sizeof m, "chaos: lua: %s", msg ? msg : "(no message)");
+    if (fx < 0 || fx >= int(g_fx.size())) return;
+    PackFx& p = g_packFx[size_t(g_fx[size_t(fx)].packN)];
+    if (strcmp(where, "tick") == 0) p.tickOff = true;
+    if (++p.errors > 3) return;
+    char m[700];
+    snprintf(m, sizeof m, "chaos: lua: %s (in its %s; %s)", msg ? msg : "(no message)", where,
+             p.errors == 3 ? "further errors of this effect aren't logged" : "the effect still runs next time");
     logLine(m);
-    if (fx >= 0 && fx < int(g_fx.size())) packFault(g_fx[size_t(fx)].packN, where);
 }
 bool pcallRef(int ref, int fx, const char* where, int nargs, double arg, bool* result) {
     lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
@@ -1164,10 +1171,12 @@ void load() {
 
 // Called by the pack thunks for an effect that came from Lua.
 void luaStart(int n) {
+    g_packFx[size_t(n)].tickOff = false;
     const luapk::LuaFx& f = luapk::g_fx[size_t(g_packFx[size_t(n)].lua)];
     if (f.start != LUA_NOREF) luapk::startCo(f.start, g_packFx[size_t(n)].lua, "start");
 }
 void luaTick(int n, double dt) {
+    if (g_packFx[size_t(n)].tickOff) return;
     const luapk::LuaFx& f = luapk::g_fx[size_t(g_packFx[size_t(n)].lua)];
     if (f.tick != LUA_NOREF) luapk::pcallRef(f.tick, g_packFx[size_t(n)].lua, "tick", 1, dt, nullptr);
 }

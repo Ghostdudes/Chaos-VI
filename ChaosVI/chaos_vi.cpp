@@ -131,6 +131,75 @@ void logLine(const char* text) {
     ::logLine(line);  // ViceHook.log
 }
 
+namespace perf {
+double ms() {
+    static LARGE_INTEGER f{};
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return double(c.QuadPart) * 1000.0 / double(f.QuadPart);
+}
+struct Stats { double since = 0, tickSum = 0, tickMax = 0, ownSum = 0, ownMax = 0, worstDt = 0, luaMax = 0; int frames = 0, hitches = 0; const char* name = ""; };
+std::map<int, Stats> g_run;  // the timed effects running now
+double g_luaMs = 0;          // this frame: Lua work that was waiting (chaos.wait, spawns, chaos.run)
+void begin(int idx, const char* name) {
+    g_run[idx] = Stats{g_now};
+    g_run[idx].name = name;
+}
+void tick(int idx, double took) {
+    auto it = g_run.find(idx);
+    if (it == g_run.end()) return;
+    it->second.tickSum += took;
+    it->second.tickMax = std::max(it->second.tickMax, took);
+}
+void frame(double dt, double own) {
+    // v0.14.7: each hitch while a timed effect runs, with the time, so it can be lined up with what the effect logs
+    // (Peds Riot: "N of N armed"). At most 300 per effect run.
+    if (dt > 0.05 && !g_run.empty()) {
+        std::string names;
+        bool log = false;
+        for (auto& kv : g_run) {
+            if (kv.second.hitches < 300) log = true;
+            names += (names.empty() ? "" : ", ") + std::string(kv.second.name);
+        }
+        if (log) {
+            char m[300];
+            snprintf(m, sizeof m, "perf: hitch %.0f ms (Chaos VI's own work that frame %.2f ms; running: %s)", dt * 1000.0, own, names.c_str());
+            logLine(m);
+        }
+    }
+    for (auto& kv : g_run) {
+        Stats& st = kv.second;
+        ++st.frames;
+        st.ownSum += own;
+        st.ownMax = std::max(st.ownMax, own);
+        st.luaMax = std::max(st.luaMax, g_luaMs);
+        st.worstDt = std::max(st.worstDt, dt);
+        if (dt > 0.05) ++st.hitches;
+    }
+    g_luaMs = 0;
+}
+void end(int idx, const char* name) {
+    auto it = g_run.find(idx);
+    if (it == g_run.end()) return;
+    const Stats& st = it->second;
+    const double secs = std::max(0.001, g_now - st.since);
+    char m[400];
+    snprintf(m, sizeof m, "perf: %s ran %.0f s: its tick avg %.2f ms, max %.2f ms; Chaos VI per frame avg %.2f ms, max %.2f ms "
+             "(waiting Lua work max %.2f ms); %d frames (%.0f fps), %d over 50 ms (worst %.0f ms)",
+             name, secs, st.frames ? st.tickSum / st.frames : 0.0, st.tickMax, st.frames ? st.ownSum / st.frames : 0.0, st.ownMax,
+             st.luaMax, st.frames, st.frames / secs, st.hitches, st.worstDt * 1000.0);
+    logLine(m);
+    g_run.erase(it);
+}
+void slow(const char* what, const char* name, double took) {
+    if (took < 5.0) return;
+    char m[200];
+    snprintf(m, sizeof m, "perf: %s%s%s took %.1f ms", what, name ? " " : "", name ? name : "", took);
+    logLine(m);
+}
+}  // namespace perf
+
 // ---- Background jobs: one worker fiber (workerMain) runs them in turn; it may WAIT. Both fibers run on the game's
 // script thread and only switch at WAIT, so the queue needs no lock (Kerosene jobs.cpp).
 struct Job {
@@ -1433,6 +1502,7 @@ void KEROSENE_CALL removeJob(void*) {
 }
 bool removeOk() { return inVehicle() && !g_removeBusy && !g_swapBusy; }
 void removeStart() {
+    if (g_removeBusy) return;  // v0.14.7: it's still going: this one is the same one
     g_removeBusy = true;
     if (!postJob(removeJob, nullptr)) g_removeBusy = false;
 }
@@ -1903,6 +1973,7 @@ bool morphOk() {
     return !g_morph.on && !g_morph.busy && !g_morph.original.valid() && !peeBodyBusy() && exists(self()) && !PED::IS_PED_DEAD_OR_DYING(self(), TRUE);
 }
 void morphStart(bool furry) {
+    if (g_morph.busy) return;  // v0.14.7: it's still going: this one is the same one
     g_morph.on = true;
     g_morph.furry = furry;
     g_morph.busy = true;
@@ -2433,6 +2504,7 @@ bool whoOk() {
            leadOf(self()) >= 0 && !PED::IS_PED_DEAD_OR_DYING(self(), TRUE);
 }
 void whoStart() {
+    if (g_whoBusy) return;  // v0.14.7: it's still going: this one is the same one
     g_who.wanted = true;
     g_whoBusy = true;
     if (!postJob(whoJob, nullptr)) g_whoBusy = false;
@@ -2591,6 +2663,7 @@ void furryStart() {
     g_furryStarsAt = g_now + 5.0;
     g_furryStarsTries = 0;
     notify("Suspect is a furry!");
+    if (g_suit.busy) return;  // v0.14.7: it's still going: this one is the same one
     if (leadOf(self()) == 1 && looks::piecesOk()) {
         g_suit.on = true;
         g_suit.busy = true;
@@ -3447,6 +3520,7 @@ void KEROSENE_CALL crashJob(void*) {
     }
 }
 void fakeCrash() {
+    if (g_crashBusy) return;  // v0.14.7: it's still going: this one is the same one
     g_crashBusy = true;
     if (!postJob(crashJob, nullptr)) g_crashBusy = false;
 }
@@ -3828,6 +3902,7 @@ void KEROSENE_CALL upgradeJob(void* user) {
 }
 bool upgradeOk() { return vparts::ok() && nativeExists(kFitPart) && nativeExists(kRemovePart) && !g_upg.busy; }
 void upgradeMine() {
+    if (g_upg.busy) return;  // v0.14.7: it's still going: this one is the same one
     g_upg.busy = true;
     if (!postJob(upgradeJob, reinterpret_cast<void*>(1))) g_upg.busy = false;
 }
@@ -4070,16 +4145,21 @@ std::vector<Ped> pedsWide(float radius, size_t max) {
 constexpr uint32_t kHeadCtl = 0x0B8484E2;
 constexpr float kBigHead = 1.5f, kSmallHead = -0.5f;
 enum HeadKind { HEAD_BIG, HEAD_SMALL, HEAD_WEIRD };
-struct BigHead { bool on = false; uint64_t store = 0; float old = 0.f; int kind = HEAD_BIG; double t0 = 0, next = 0; float last = -9.f; int slot = -1; } g_bigHead;
+struct BigHead { bool on = false; uint64_t store = 0; float old = 0.f; int kind = HEAD_BIG; double t0 = 0, next = 0; float last = -9.f; int slot = -1; Ped ped; } g_bigHead;
 int headSlot(uint64_t s) {
     uint64_t list = 0;
     uint32_t n = 0;
     if (!s || !diag::rdv(s + 0x20, list) || !diag::rdv(s + 0x50, n) || n == 0 || n > 50000) return -1;
+    std::vector<uint8_t> buf(size_t(n) * 12);
+    if (!diag::rd(list, buf.data(), buf.size())) return -1;
     for (uint32_t k = 0; k < n; ++k) {
         uint32_t id = 0;
         uint16_t slot = 0;
-        if (!diag::rdv(list + k * 12, id)) return -1;
-        if (id == kHeadCtl) return diag::rdv(list + k * 12 + 0xA, slot) ? int(slot) : -1;
+        memcpy(&id, &buf[size_t(k) * 12], 4);
+        if (id == kHeadCtl) {
+            memcpy(&slot, &buf[size_t(k) * 12 + 0xA], 2);
+            return int(slot);
+        }
     }
     return -1;
 }
@@ -4102,12 +4182,22 @@ bool bigHeadOk() {
 }
 void headStart(int kind) {
     const uint64_t s = diag::storeOf(diag::myPed());
-    g_bigHead = BigHead{s != 0, s, s ? ctlValue(s, kHeadCtl, 0.f) : 0.f, kind, g_now};
+    g_bigHead = BigHead{s != 0, s, 0.f, kind, g_now};
     g_bigHead.slot = headSlot(s);
+    g_bigHead.ped = self();
+    if (!headValue(s, g_bigHead.slot, &g_bigHead.old)) g_bigHead.old = 0.f;  // v0.14.7: one read, not a second full scan
     if (s && kind != HEAD_WEIRD) {
         g_bigHead.last = kind == HEAD_SMALL ? kSmallHead : kBigHead;
+        const double t0 = perf::ms();
         diag::guardedSet(s, kHeadCtl, g_bigHead.last);
+        const double took = perf::ms() - t0;
         g_bigHead.next = g_now + 1.0;
+        float after = -99.f;
+        const bool read = headValue(s, g_bigHead.slot, &after);
+        char m[200];
+        snprintf(m, sizeof m, "perf: head: slot %d, was %.3f, set %.3f in %.2f ms, read back %s%.3f", g_bigHead.slot, g_bigHead.old,
+                 g_bigHead.last, took, read ? "" : "(failed) ", after);
+        logLine(m);
     }
 }
 void bigHeadStart() { headStart(HEAD_BIG); }
@@ -4115,15 +4205,23 @@ void bigHeadTick(double) {
     if (!g_bigHead.on || g_now < g_bigHead.next) return;
     const bool weird = g_bigHead.kind == HEAD_WEIRD;
     g_bigHead.next = g_now + (weird ? 1.0 / 3.0 : 5.0);
-    const uint64_t s = diag::storeOf(diag::myPed());
-    if (!s || s != g_bigHead.store) return;  // another character now: left alone
+    if (!(self() == g_bigHead.ped)) return;  // another character now: left alone
+    const uint64_t s = g_bigHead.store;
     if (!weird) {
         const float want = g_bigHead.kind == HEAD_SMALL ? kSmallHead : kBigHead;
         float cur = want;
-        if (headValue(s, g_bigHead.slot, &cur) && std::fabs(cur - want) > 0.01f) {
+        const bool read = headValue(s, g_bigHead.slot, &cur);
+        if (read && std::fabs(cur - want) > 0.01f) {
+            const double t0 = perf::ms();
             diag::guardedSet(s, kHeadCtl, want);
+            const double took = perf::ms() - t0;
             static int resets = 0;
-            if (++resets <= 5) logLine("chaos: head: the game had put the head back: set again");
+            if (++resets <= 5) {
+                char m[200];
+                snprintf(m, sizeof m, "chaos: head: the game had put the head back (read %.3f, want %.3f, was %.3f): set again in %.2f ms",
+                         cur, want, g_bigHead.old, took);
+                logLine(m);
+            }
         }
         return;
     }
@@ -4132,10 +4230,7 @@ void bigHeadTick(double) {
     diag::guardedSet(s, kHeadCtl, v);
 }
 void bigHeadStop() {
-    if (g_bigHead.on) {
-        const uint64_t s = diag::storeOf(diag::myPed());
-        if (s && s == g_bigHead.store) diag::guardedSet(s, kHeadCtl, g_bigHead.old);
-    }
+    if (g_bigHead.on && self() == g_bigHead.ped && g_bigHead.store) diag::guardedSet(g_bigHead.store, kHeadCtl, g_bigHead.old);
     g_bigHead.on = false;
 }
 constexpr uint64_t kNearPoint = 0xF9ACE1E1A64A83B4ull, kItemAt = 0xF05489EDD8A5D1D3ull;
@@ -4195,6 +4290,7 @@ constexpr double kKickSpin = 1.1;
 struct Kick { bool on = false, car = false; Entity e; Vector3 fwd{}, rot0{}; double t0 = 0; } g_kick;
 bool kickOk() { return !g_kick.on && exists(self()) && !PED::IS_PED_DEAD_OR_DYING(self(), TRUE) && !g_ko.on && (!inVehicle() || !ENTITY::IS_ENTITY_IN_AIR(myVehicle())); }
 void kickStart() {
+    if (g_kick.on) return;  // v0.14.7: it's still going: this one is the same one
     Kick k;
     k.car = inVehicle();
     k.e = k.car ? Entity(myVehicle()) : Entity(self());
@@ -4564,11 +4660,13 @@ void KEROSENE_CALL launchersJob(void*) {
 }
 bool launchersOk() { return !g_glBusy && exists(self()) && getGameVersion() == inv::kBuild; }
 void launchersStart() {
+    if (g_glBusy) return;  // v0.14.7: it's still going: this one is the same one
     g_glBusy = true;
     if (!postJob(launchersJob, nullptr)) g_glBusy = false;
 }
 bool loadoutOk() { return !g_loadoutBusy && exists(self()) && !PED::IS_PED_DEAD_OR_DYING(self(), TRUE) && getGameVersion() == inv::kBuild; }
 void loadoutStart() {
+    if (g_loadoutBusy) return;  // v0.14.7: it's still going: this one is the same one
     g_loadoutBusy = true;
     if (!postJob(loadoutJob, nullptr)) g_loadoutBusy = false;
 }
@@ -4745,6 +4843,7 @@ void KEROSENE_CALL tanksJob(void*) {
 }
 bool hostileOk() { return !g_hostileBusy && exists(self()); }
 void hostileStart(bool tanks) {
+    if (g_hostileBusy) return;  // v0.14.7: it's still going: this one is the same one
     g_hostileBusy = true;
     if (!postJob(tanks ? tanksJob : policeJob, nullptr)) g_hostileBusy = false;
 }
@@ -4795,6 +4894,8 @@ struct PackFx {
     int lua = -1;  // v0.12.0: an effect from a Lua file (lua_packs.inc): its functions in luapk::g_fx
     std::wstring sound;  // v0.14.6: its sound's full path: the sound file named like its .lua file (luapk::matchSounds)
     std::wstring stem, folder;  // the .lua file it came from (without .lua) and its pack's folder
+    bool tickOff = false;       // v0.14.7: its tick errored: no more ticks until it next starts
+    int errors = 0;             // v0.14.7: its Lua errors so far (the first 3 are logged)
 };
 std::vector<PackFx> g_packFx;
 void luaStart(int n);
@@ -5003,9 +5104,7 @@ void loadPacks() {
 }
 #include "lua_packs.inc"  // v0.12.0: effect packs written in Lua
 
-// ---------------------------------------------------------------------------------------------------------------
-// Running effects
-// ---------------------------------------------------------------------------------------------------------------
+bool g_paused = false;
 struct Active {
     int idx;
     double end, length;
@@ -5040,18 +5139,35 @@ bool groupBusy(int g) {
 bool canStart(int i) {
     const Effect& e = kEffects[i];
     if (g_noChaos && !isMeta(i)) return false;  // No Chaos: nothing at all
-    return !isActive(i) && !groupBusy(e.group) && (!e.usable || e.usable());
+    (void)e;
+    return true;
 }
 
 void stopOne(size_t k) {
-    const Effect& e = kEffects[g_active[k].idx];
-    if (e.stop) e.stop();
+    const int idx = g_active[k].idx;
+    const Effect& e = kEffects[idx];
+    const double t0 = perf::ms();
+    if (e.stop && !g_paused) e.stop();  // paused: it was stopped already
+    perf::slow("stopping", e.name, perf::ms() - t0);
+    perf::end(idx, e.name);
     g_active.erase(g_active.begin() + long(k));
 }
 
+void setPaused(bool on) {
+    if (on == g_paused) return;
+    for (const Active& a : g_active) {  // pausing stops each running effect; resuming starts it again
+        const Effect& e = kEffects[a.idx];
+        if (on && e.stop) e.stop();
+        if (!on && e.start) e.start();
+    }
+    g_paused = on;
+    notify(on ? "Chaos paused" : "Chaos resumed");
+    logLine(on ? "chaos: paused (running effects stopped, timers hold)" : "chaos: resumed (running effects started again)");
+}
 void stopAll() {
     g_cancelling = true;
     while (!g_active.empty()) stopOne(g_active.size() - 1);
+    g_paused = false;  // v0.14.7: a pause ends with them (they were stopped when it began)
     if (g_gravOn) gravHelper(1.f);        // v0.14.0: in case a Lua effect's stop didn't get to it
     if (g_weatherBefore) weatherRelease();
     peeStop();  // Take a Piss is instant now (v0.10.22): one still waiting for its turn ends here
@@ -5122,14 +5238,21 @@ void KEROSENE_CALL onFxSound(void* user, int32_t v) {
 void startEffect(int i) {
     if (i < 0 || i >= kCount) return;
     const Effect& e = kEffects[i];
-    if (!canStart(i)) {
-        char msg[128];
-        snprintf(msg, sizeof msg, "Chaos: %s can't start right now", e.name);
-        notify(msg);
-        return;
-    }
+    if (!canStart(i)) return;  // No Chaos
+    if (g_paused) setPaused(false);  // v0.14.7: an effect started by hand (list, hotkey, vote) ends a pause first
+    for (Active& a : g_active)
+        if (a.idx == i) {  // v0.14.7: already running: its timer starts over (as in Chaos Mod V)
+            a.end = g_now + a.length;
+            playActivation(i);
+            char msg[160];
+            snprintf(msg, sizeof msg, "Chaos: %s (again: its timer starts over)", e.name);
+            logLine(msg);
+            return;
+        }
     g_shownAs = -1;
+    const double t0 = perf::ms();
     if (e.start) e.start();
+    perf::slow("starting", e.name, perf::ms() - t0);
     playActivation(i);
     g_lastIdx = i;
     const int shown = g_shownAs >= 0 ? g_shownAs : i;  // a fake shows as the effect it pretends to be
@@ -5148,6 +5271,7 @@ void startEffect(int i) {
         if (e.len != L_META) len *= g_lenMul;
         len = std::max(1.0, len);
         g_active.push_back({i, g_now + len, len});
+        perf::begin(i, e.name);
     } else {
         g_recent.push_back({shown, g_now, i});
     }
@@ -5155,6 +5279,7 @@ void startEffect(int i) {
 
 // A random enabled effect that can start now (not the last one, not a meta), or -1.
 int pickRandom() {
+    struct T { double t0 = perf::ms(); ~T() { perf::slow("picking an effect", nullptr, perf::ms() - t0); } } timing;
     std::vector<int> pool;
     for (int i = 0; i < kCount; ++i)
         if (g_enabled[i] && i != g_lastIdx && !isMeta(i) && canStart(i)) pool.push_back(i);
@@ -5180,7 +5305,7 @@ void triggerMeta() {
 void triggerRandom() {
     const int i = pickRandom();
     if (i < 0) {
-        notify("Chaos: no effect can start right now");
+        notify("Chaos: no effects to pick from (give some a weight)");
         return;
     }
     startEffect(i);
@@ -5809,6 +5934,7 @@ void voteTick() {
 }
 
 void newVote() {
+    struct T { double t0 = perf::ms(); ~T() { perf::slow("a new vote", nullptr, perf::ms() - t0); } } timing;
     std::vector<int> pool;
     for (int i = 0; i < kCount; ++i)
         if (g_enabled[i] && i != g_lastIdx && !isMeta(i) && canStart(i)) pool.push_back(i);
@@ -5882,7 +6008,11 @@ void drawOverlay() {
     if (g_on) {
         const float frac = float(std::max(0.0, std::min(1.0, 1.0 - (g_next - g_now) / std::max(1, g_interval))));
         drawRect(0.f, 0.f, 1.f, 0.010f, 0x00000099);
-        drawRect(0.f, 0.f, frac, 0.010f, 0x3DA5FFFF);
+        drawRect(0.f, 0.f, frac, 0.010f, g_paused ? 0xFFC04DFF : 0x3DA5FFFF);  // v0.14.7: amber while paused
+        if (g_paused) {
+            drawRect(0.5f - 0.05f, 0.014f, 0.10f, 0.030f, 0x000000A0);
+            drawText("Paused", 0.5f, 0.017f, 0.020f, 0xFFC04DFF, 1);
+        }
     }
     const float x1 = 0.985f, w = 0.17f, x0 = x1 - w;
     float y = 0.30f;
@@ -5991,6 +6121,7 @@ int hotkeyIndex(const char* name) {
     return 0;
 }
 int g_hkChaos = 'L' | menu::kKeyCtrl, g_hkMenu = VK_OEM_PERIOD | menu::kKeyCtrl, g_hkList = VK_OEM_COMMA | menu::kKeyCtrl;
+int g_hkPause = 0, g_hkRandom = 0;
 std::string hotkeyName(int code) { return menu::keyLabel(code); }
 int codeOfChoice(int index) {
     const auto& v = hotkeyChoices();
@@ -6001,20 +6132,52 @@ bool g_autoStart = false, g_autoDone = false;
 double g_autoSince = -1;
 void drawPicker();
 namespace ws { void tick(); }  // v0.13.6: workshop.inc, below
+// v0.14.7: the game routines the effects use are found once, the first time you're in the game. (Until now that
+// happened inside the "can it start now?" checks; with those gone, Big Head Mode found no character to change.)
+void setupOnce() {
+    static bool done = false;
+    if (done || !exists(self())) return;
+    done = true;
+    looks::check();
+    looks::piecesOk();
+    diag::bodyOk();
+    pscale::ok();
+    vparts::ok();
+    fp::ok();
+    char m[240];
+    snprintf(m, sizeof m, "chaos: setup: looks %s, pieces %s, body %s, size %s, parts %s", looks::check() ? "ok" : "no",
+             looks::piecesOk() ? "ok" : "no", diag::bodyOk() ? "ok" : "no", pscale::ok() ? "ok" : "no", vparts::ok() ? "ok" : "no");
+    logLine(m);
+}
 void KEROSENE_CALL onTick(void*, double dt) {
+    struct Frame {  // v0.14.7: all of this frame's work, for the timings
+        double dt, t0 = perf::ms();
+        ~Frame() { perf::frame(dt, perf::ms() - t0); }
+    } frameTiming{dt};
     g_now += dt;
     g_heartbeat = GetTickCount();
+    setupOnce();
     hotkeyTick();
     if (g_chatWanted) ensureThread(g_chatRunning, chatThread);
     if (g_srvWanted) ensureThread(g_srvRunning, srvThread);
+    if (g_paused && g_on) {  // v0.14.7: Pause Chaos: every timer holds still; the effects are stopped
+        for (Active& a : g_active) a.end += dt;
+        g_next += dt;
+        g_metaNext += dt;
+        g_voteAfter += dt;
+    }
     // Run timed effects; stop the ones whose time is up.
-    for (size_t k = 0; k < g_active.size();) {
+    for (size_t k = 0; k < g_active.size() && !g_paused;) {
         if (g_now >= g_active[k].end) {
             stopOne(k);
             continue;
         }
         const Effect& e = kEffects[g_active[k].idx];
-        if (e.tick) e.tick(dt);
+        if (e.tick) {
+            const double t0 = perf::ms();
+            e.tick(dt);
+            perf::tick(g_active[k].idx, perf::ms() - t0);
+        }
         ++k;
     }
     if (g_gravOn) gravTick(dt);  // chaos.gravity (v0.14.0)
@@ -6032,7 +6195,11 @@ void KEROSENE_CALL onTick(void*, double dt) {
             g_autoSince = -1;
         }
     }
-    luapk::tick();  // v0.12.0: Lua effects waiting (chaos.wait, spawns) go on
+    {
+        const double t0 = perf::ms();
+        luapk::tick();  // v0.12.0: Lua effects waiting (chaos.wait, spawns) go on
+        perf::g_luaMs = perf::ms() - t0;
+    }
     ws::tick();     // v0.13.6: a Workshop download that finished
     reloadTick();  // v0.12.6: Reload Effects, once nothing of a pack is still running
     if (g_fly.on) flyTick(dt);
@@ -6229,6 +6396,8 @@ void KEROSENE_CALL onHkMenu(void*, int32_t v) {
     menu::g_closeKey = hotkeyName(v);
 }
 void KEROSENE_CALL onHkList(void*, int32_t v) { g_hkList = v; }
+void KEROSENE_CALL onHkPause(void*, int32_t v) { g_hkPause = v; }
+void KEROSENE_CALL onHkRandom(void*, int32_t v) { g_hkRandom = v; }
 void KEROSENE_CALL onAutoStart(void*, int32_t v) { g_autoStart = v != 0; }
 void KEROSENE_CALL onSplash(void*, int32_t v) { menu::g_splashOn = v != 0; }
 void KEROSENE_CALL onVersionInfo(void*, char* out, uint32_t n);  // below kVersion
@@ -6320,7 +6489,7 @@ KeroItem g_pickItem = 0;  // the main page's Effect list (Trigger Selected Effec
 std::vector<std::string> g_cats, g_packNames;  // the categories and packs, in the order the effects have them, built-in first
 void buildEffectRows();
 void KEROSENE_CALL onReloadEffects(void*);
-constexpr const char* kVersion = "0.14.6";  // v0.13.6: here so the update check (workshop.inc) can read it
+constexpr const char* kVersion = "0.14.7";  // v0.13.6: here so the update check (workshop.inc) can read it
 #include "workshop.inc"  // v0.13.6: browsing and installing packs from the Chaos VI Workshop
 bool g_pickerOpen = false;
 double g_pickerClosedAt = -1;  // the game's keyboard stays blocked a moment after closing, so Esc doesn't pause it
@@ -6462,6 +6631,18 @@ void hotkeyTick() {
         };
         if (is(g_hkChaos)) {  // Chaos Mode on / off (v0.10.12; until then the menu)
             setChaos(!g_on);
+            continue;
+        }
+        if (is(g_hkPause)) {  // v0.14.7: Pause Chaos
+            if (!g_on) {
+                notify("Chaos Mode isn't on");
+            } else {
+                setPaused(!g_paused);
+            }
+            continue;
+        }
+        if (is(g_hkRandom)) {  // v0.14.7: a random effect now (Chaos Mode on or off)
+            triggerRandom();
             continue;
         }
         if (is(g_hkMenu)) {  // the menu (v0.10.12)
@@ -6641,6 +6822,12 @@ void setup() {
             nullptr), 1);
         menu::item_set_saved(menu::add_key(set, "Effect List Key", (std::string("Opens the list to run any effect at will.") + how).c_str(),
             g_hkList, onHkList, nullptr), 1);
+        const char* const clear = " Backspace clears it. Not set until you give it a key.";
+        menu::item_set_saved(menu::add_key(set, "Pause Chaos Key", (std::string("Pauses and resumes Chaos Mode: running effects switch "
+            "off and every timer holds still; resuming switches them back on for the time they had left.") + how + clear).c_str(), g_hkPause,
+            onHkPause, nullptr), 1);
+        menu::item_set_saved(menu::add_key(set, "Random Effect Key", (std::string("Starts a random effect right now, from the ones "
+            "you've given a weight, with Chaos Mode on or off.") + how + clear).c_str(), g_hkRandom, onHkRandom, nullptr), 1);
         menu::g_closeKey = hotkeyName(g_hkMenu);  // v0.11.9: the keys line said Ctrl+, after the swap, the list's key
         menu::add_header(set, "Start");
         menu::item_set_saved(menu::add_toggle(set, "Start Chaos Mode on Game Load", "Chaos Mode starts by itself 5 s after you're in the "

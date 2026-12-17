@@ -4,6 +4,5 @@ chaos.effect{
     category = "Teleport",
     type = "instant",
     desc = "You're taken to Leonida State Prison.",
-    usable = function() return ChaosVI.canTeleport() end,
     start = function() ChaosVI.go(ChaosVI.placeByKey.prison) end,
 }

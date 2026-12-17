@@ -4,7 +4,6 @@ chaos.effect{
     category = "Peds",
     type = "instant",
     desc = "Everyone in the vehicles around you gets out.",
-    usable = function() return chaos.canScan() end,
     start = function()
         local me = chaos.player()
         for _, v in ipairs(chaos.nearbyVehicles(80, 30)) do

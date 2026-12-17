@@ -20,9 +20,7 @@ chaos.effect{
     name = "Dance Party",
     category = "Peds",
     type = "short",
-    conflict = "peds",
     desc = "Everyone on foot around you starts dancing.",
-    usable = function() return chaos.canScan() end,
     start = function() dancers, nextScan = {}, 0 end,
     tick = function()
         if chaos.now() < nextScan then return end

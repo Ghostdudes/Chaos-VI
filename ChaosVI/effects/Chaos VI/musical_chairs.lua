@@ -11,10 +11,6 @@ chaos.effect{
     category = "Vehicles",
     type = "instant",
     desc = "You swap to a random free seat in your vehicle.",
-    usable = function()
-        local v = chaos.vehicle()
-        return v ~= nil and #freeSeats(v) > 0
-    end,
     start = function()
         local v = chaos.vehicle()
         if not v then return end

@@ -5,7 +5,6 @@ chaos.effect{
     name = "Superhot",
     category = "Time",
     type = "long",
-    conflict = "game speed",
     desc = "Time only moves when you move.",
     start = function() scale = 1.0 end,
     tick = function(dt)

@@ -6,7 +6,6 @@ chaos.effect{
     category = "Vehicles",
     type = "instant",
     desc = "Your vehicle flips upside down, still going (already upside down, it's turned back over).",
-    usable = function() return chaos.vehicle() ~= nil end,
     start = function()
         local v = chaos.vehicle()
         if not v then return end

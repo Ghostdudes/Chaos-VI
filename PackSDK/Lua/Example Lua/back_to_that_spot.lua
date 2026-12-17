@@ -13,7 +13,6 @@ chaos.effect{
     type = "instant",
     startsOff = true,
     desc = "Takes you back to the spot you remembered, even from an earlier session. Your vehicle comes along.",
-    usable = function() return spot() ~= nil end,
     start = function()
         local x, y, z, h = spot()
         if not x then return end

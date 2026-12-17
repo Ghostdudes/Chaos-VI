@@ -3,7 +3,6 @@ chaos.effect{
     category = "Vehicles",
     type = "instant",
     desc = "Your vehicle's doors, hood and trunk come off.",
-    usable = function() return chaos.vehicle() ~= nil end,
     start = function()
         local v = chaos.vehicle()
         if not v then return end

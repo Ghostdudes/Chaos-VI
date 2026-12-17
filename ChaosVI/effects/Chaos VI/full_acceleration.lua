@@ -4,7 +4,6 @@ chaos.effect{
     category = "Vehicles",
     type = "short",
     desc = "Your vehicle won't stop speeding up.",
-    usable = function() return chaos.vehicle() ~= nil end,
     tick = function(dt)
         local v = chaos.vehicle()
         if not v or ENTITY.IS_ENTITY_IN_AIR(v) then return end

@@ -4,7 +4,6 @@ chaos.effect{
     name = "Low Gravity",
     category = "World",
     type = "long",
-    conflict = "gravity",
     desc = "A quarter of normal gravity: huge jumps, slow falls, floaty cars.",
     start = function() chaos.gravity(0.25) end,
     stop = function() chaos.gravity(1) end,

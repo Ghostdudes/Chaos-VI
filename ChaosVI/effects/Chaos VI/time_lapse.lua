@@ -5,7 +5,6 @@ chaos.effect{
     name = "Time Lapse",
     category = "Time",
     type = "short",
-    conflict = "clock",
     desc = "The clock races: a whole day in seconds.",
     start = function() minutes = 0 end,
     tick = function(dt)

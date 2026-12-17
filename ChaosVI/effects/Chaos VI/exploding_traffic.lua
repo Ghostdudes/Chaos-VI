@@ -4,7 +4,6 @@ chaos.effect{
     category = "Vehicles",
     type = "instant",
     desc = "Every vehicle around you blows up.",
-    usable = function() return chaos.canScan() end,
     start = function()
         local me = chaos.player()
         local c = chaos.coords()

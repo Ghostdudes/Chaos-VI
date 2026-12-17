@@ -7,7 +7,6 @@ chaos.effect{
     category = "Peds",
     type = "long",
     desc = "Everyone around you turns invisible.",
-    usable = function() return chaos.canScan() end,
     start = function() hidden, nextScan = {}, 0 end,
     tick = function()
         if chaos.now() < nextScan then return end

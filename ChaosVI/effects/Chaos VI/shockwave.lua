@@ -19,7 +19,6 @@ chaos.effect{
     category = "World",
     type = "instant",
     desc = "Everything around you is blown away.",
-    usable = function() return chaos.canScan() end,
     start = function()
         local c = chaos.coords()
         pushAway(chaos.pedsWide(90, 100), c, 90, 45, 0.35)

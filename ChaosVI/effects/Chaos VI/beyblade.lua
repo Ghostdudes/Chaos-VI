@@ -7,7 +7,6 @@ chaos.effect{
     category = "Vehicles",
     type = "short",
     desc = "Every vehicle within 400 m spins like a top, boats too: parked ones and NPCs', not yours.",
-    usable = function() return chaos.canScan() end,
     start = function() spinning, nextScan = {}, 0 end,
     tick = function()
         if chaos.now() >= nextScan then

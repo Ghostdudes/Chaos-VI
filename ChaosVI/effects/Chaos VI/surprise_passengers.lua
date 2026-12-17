@@ -15,10 +15,6 @@ chaos.effect{
     category = "Peds",
     type = "instant",
     desc = "People nearby are suddenly sitting in your vehicle's free seats.",
-    usable = function()
-        local v = chaos.vehicle()
-        return v ~= nil and chaos.canScan() and freeSeats(v) > 0
-    end,
     start = function()
         local v = chaos.vehicle()
         if not v then return end

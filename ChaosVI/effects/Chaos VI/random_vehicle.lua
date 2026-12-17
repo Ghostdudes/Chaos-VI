@@ -5,6 +5,5 @@ chaos.effect{
     category = "Vehicles",
     type = "instant",
     desc = "The car you're in turns into a random other vehicle (any but trailers and trains) in a random version: you, your passengers and your speed carry over, and it starts without a key. On foot you get one where you are, and keep going in it.",
-    usable = function() return chaos.canSwapVehicle() end,
     start = function() chaos.swapVehicle() end,
 }

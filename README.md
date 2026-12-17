@@ -49,7 +49,9 @@ You need GTA VI running with a **ViceHook** plugin loader (the `mods` folder you
 | **Ctrl+.** | the Chaos VI menu |
 | **Ctrl+,** | the effect list: run any effect at will (type to search) |
 
-Change any of them in the menu under **Chaos VI Settings > Hotkeys**: pick a row and press the new key.
+Change any of them in the menu under **Chaos VI Settings > Hotkeys**: pick a row and press the new key (Backspace
+clears it). Two more start with no key, for you to set there: **Pause Chaos** (running effects switch off and the timers
+hold still; resuming switches them back on for the time they had left) and **Random Effect** (a random effect right now).
 
 ## Voting
 
@@ -92,7 +94,7 @@ version and link (without one, the folder's name is the pack's name).
 
 Packs are written in Lua: plain text files, no compiler. A Lua effect can use any game command (all of ViceHook's
 natives) plus Chaos VI's helpers, and packs are sandboxed: no files, programs or internet, and a script error only
-switches that effect off, so they're safe to share. Start from [`PackSDK/Lua`](PackSDK/Lua).
+stops that effect's run, so they're safe to share. Start from [`PackSDK/Lua`](PackSDK/Lua).
 
 Chaos VI's own effects are a Lua pack too, one file per effect, in
 [`ChaosVI/effects/Chaos VI`](ChaosVI/effects/Chaos%20VI). They're the best examples there are. An effect can also

@@ -12,7 +12,6 @@ chaos.effect{
     category = "Player",
     type = "short",
     desc = "You're on fire, and it keeps burning.",
-    usable = alive,
     start = function()
         nextCheck = 0
         FIRE.START_ENTITY_FIRE(chaos.player(), 0.0, 0, 0)

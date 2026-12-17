@@ -4,10 +4,8 @@ chaos.effect{
     name = "Teleport Into Nearby Vehicle",
     category = "Player",
     type = "instant",
-    conflict = "vehicle exit",
     desc = "You're put in the nearest other vehicle: at the wheel if there's room, the driver thrown out if not. In a "
         .. "vehicle already, you jump to the next one.",
-    usable = function() return chaos.canScan() end,
     start = function()
         local mine = chaos.vehicle()
         local v

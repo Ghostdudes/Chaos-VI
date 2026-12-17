@@ -53,6 +53,7 @@ std::string g_captureNote;  // why the last press wasn't taken
 // A hotkey as a number: the virtual key, plus 0x10000 for Ctrl and 0x20000 for Shift.
 constexpr int kKeyCtrl = 0x10000, kKeyShift = 0x20000;
 std::string keyLabel(int code) {
+    if (code == 0) return "Not set";  // v0.14.7: an unbound hotkey
     const DWORD vk = DWORD(code & 0xFFFF);
     std::string s;
     if (code & kKeyCtrl) s += "Ctrl+";
@@ -440,6 +441,14 @@ void key(DWORD vk, bool ctrl, bool shift, bool repeat) {
             vk == VK_RSHIFT || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN)
             return;  // still being held together
         if (vk == VK_ESCAPE || vk == kPadB) { g_capture = 0; return; }
+        if (vk == VK_BACK && !ctrl && !shift) {  // v0.14.7: Backspace clears it (no key)
+            it->i = 0;
+            g_capture = 0;
+            g_captureNote.clear();
+            changed(*it);
+            fire(*it);
+            return;
+        }
         if (vk == 0 || (vk >= 0xC3 && vk <= 0xDA)) return;  // pad buttons (VK_GAMEPAD_*) aren't hotkeys
         // Without Ctrl only keys that type nothing and move nothing in the menus: F1-F24, Insert, Delete, Home, End,
         // Page Up / Down, Pause, Scroll Lock.

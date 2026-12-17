@@ -13,7 +13,6 @@ chaos.effect{
     category = "Vehicles",
     type = "long",
     desc = "Every driver around you tries to drive into you.",
-    usable = function() return chaos.canScan() end,
     start = function() cars, nextTask, nextPull = {}, 0, 0 end,
     tick = function()
         local me = chaos.player()

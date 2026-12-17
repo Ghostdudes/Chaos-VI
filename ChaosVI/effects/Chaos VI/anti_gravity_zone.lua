@@ -17,9 +17,7 @@ chaos.effect{
     name = "Anti-Gravity Zone",
     category = "World",
     type = "short",
-    conflict = "float",
     desc = "People and vehicles around you float up and hang in the air.",
-    usable = function() return chaos.canScan() end,
     start = function() floaters, count, nextScan = {}, 0, 0 end,
     tick = function()
         local now = chaos.now()

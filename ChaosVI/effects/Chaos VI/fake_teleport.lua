@@ -4,6 +4,5 @@ chaos.effect{
     category = "Teleport",
     type = "instant",
     desc = "Shows as a real teleport and takes you there; a few seconds later you're back where you were.",
-    usable = function() return ChaosVI.canTeleport() end,
     start = function() ChaosVI.fake(1) end,
 }

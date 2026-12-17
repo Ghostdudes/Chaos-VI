@@ -6,7 +6,6 @@ chaos.effect{
     category = "Vehicles",
     type = "long",
     desc = "Every vehicle around you is locked: no stealing.",
-    usable = function() return chaos.canScan() end,
     start = function() locked, nextScan = {}, 0 end,
     tick = function()
         if chaos.now() < nextScan then return end

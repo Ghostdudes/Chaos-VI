@@ -7,7 +7,6 @@ chaos.effect{
     category = "Vehicles",
     type = "short",
     desc = "Every vehicle around you is thrown high into the sky, and every one you come near after.",
-    usable = function() return chaos.canScan() end,
     start = function() launched, nextLaunch, count = {}, 0, 0 end,
     tick = function()
         local now = chaos.now()

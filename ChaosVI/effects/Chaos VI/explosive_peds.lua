@@ -7,7 +7,6 @@ chaos.effect{
     category = "Peds",
     type = "short",
     desc = "Anyone near you who gets hurt, knocked over or killed blows up.",
-    usable = function() return chaos.canScan() end,
     start = function() seen, boomed, nextCheck = {}, {}, 0 end,
     tick = function()
         if chaos.now() < nextCheck then return end

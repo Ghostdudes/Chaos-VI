@@ -7,7 +7,6 @@ chaos.effect{
     category = "Peds",
     type = "short",
     desc = "Everyone on foot around you is knocked off their feet and sent flying, high and away from you, and anyone who comes near after.",
-    usable = function() return chaos.canScan() end,
     start = function() recent, total, nextThrow = {}, 0, 0 end,
     tick = function()
         local now = chaos.now()

@@ -5,7 +5,6 @@ chaos.effect{
     category = "Peds",
     type = "instant",
     desc = "People around you catch fire, drivers too.",
-    usable = function() return chaos.canScan() end,
     start = function()
         local me = chaos.player()
         local list, seen = {}, {}

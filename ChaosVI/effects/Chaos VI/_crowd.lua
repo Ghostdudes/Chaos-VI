@@ -1,4 +1,4 @@
--- Shared by Everyone Hates You and Peds Riot (they never run together: both have conflict "peds"). People are turned
+-- Shared by Everyone Hates You and Peds Riot. People are turned
 -- as Kerosene's Zombie Mode does: they ignore what goes on around them, fight hard and never flee.
 ChaosVI = ChaosVI or {}
 
@@ -129,6 +129,15 @@ function ChaosVI.crowdTick()
         if t.up then t.at = chaos.coords(t.p) end
     end
     local mine = chaos.coords()
+    if c.ticks % 5 == 0 then  -- how big the fight is, every 5 s (for the timings in ViceHook.log)
+        local up, fighting, armed = 0, 0, 0
+        for _, t in ipairs(c.turned) do
+            if t.up then up = up + 1 end
+            if t.fighter and t.up then fighting = fighting + 1 end
+            if c.armed[t.key] then armed = armed + 1 end
+        end
+        chaos.log((all and "Everyone Hates You" or "Peds Riot") .. ": " .. #c.turned .. " people, " .. up .. " up, " .. fighting .. " fighting, " .. armed .. " armed")
+    end
     if not all then
         -- every 3 s, anyone not armed yet goes back in the queue (3 tries in all); anyone armed is never queued again
         if chaos.now() >= c.nextArmCheck and not c.armBusy and #c.queue == 0 then

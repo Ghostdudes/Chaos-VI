@@ -4,7 +4,6 @@ chaos.effect{
     category = "Vehicles",
     type = "instant",
     desc = "Your vehicle's tank drops to 5%.",
-    usable = function() return chaos.vehicle() ~= nil end,
     start = function()
         local v = chaos.vehicle()
         if v then _UNNAMED._0x27AF2B2CB362AC7B(v, 0.05) end

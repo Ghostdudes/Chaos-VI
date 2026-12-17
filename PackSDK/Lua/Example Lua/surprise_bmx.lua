@@ -6,9 +6,6 @@ chaos.effect{
     type = "instant",
     desc = "A BMX appears in front of you.",
     startsOff = true,
-    usable = function()                          -- only on foot
-        return chaos.vehicle() == nil
-    end,
     start = function()
         local bike = chaos.spawnVehicle("bmx")   -- a model name; 5 m in front of you by default
         if bike then

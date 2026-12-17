@@ -7,9 +7,7 @@ chaos.effect{
     name = "Everyone Flees",
     category = "Peds",
     type = "short",
-    conflict = "peds",
     desc = "Everyone runs from you, drivers too.",
-    usable = function() return chaos.canScan() end,
     start = function() fleeing, count, nextScan = {}, 0, 0 end,
     tick = function()
         local me = chaos.player()

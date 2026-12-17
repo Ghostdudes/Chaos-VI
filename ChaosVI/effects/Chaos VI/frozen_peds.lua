@@ -17,7 +17,6 @@ chaos.effect{
     category = "Peds",
     type = "short",
     desc = "Everyone around you is stuck where they stand, drivers and their cars too.",
-    usable = function() return chaos.canScan() end,
     start = function() frozen, count, nextScan = {}, 0, 0 end,
     tick = function()
         if chaos.now() < nextScan then return end
