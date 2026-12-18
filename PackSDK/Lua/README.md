@@ -167,6 +167,7 @@ A command the game doesn't like may fault inside the game: that's caught, and be
 | `chaos.mover()` | your vehicle if you're in one, else you |
 | `chaos.pedsWide(radius, max)` | people further out than `nearbyPeds` reaches: yours plus the ones the people around you know of (defaults 100 m, 60) |
 | `chaos.vehiclesWide(radius, max)` | the same for vehicles; not yours |
+| `chaos.objects(radius, max)` | the objects (props) around you, nearest first (defaults 60 m, 60). Found by rays swept around you while an effect keeps asking, so ask again every second or so: the list fills in over the first second |
 | `chaos.canScan()` | true if the nearby lists work in this game build |
 | `chaos.setWeather(name)` | weather now and kept, e.g. `"am_thunder_storm"`; `chaos.clearWeather()` gives the game its own back |
 | `chaos.gravity(share)` | gravity at a share of normal (0-1) for you and the vehicles near you, with a safe landing; `chaos.gravity(1)` is normal again |

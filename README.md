@@ -34,7 +34,9 @@ Download the latest build from [Releases](https://github.com/Ghostdudes/Chaos-VI
 
 ## Install
 
-You need GTA VI running with a **ViceHook** plugin loader (the `mods` folder your loader reads `.asi` plugins from).
+You need GTA VI running with **[ViceHook](https://github.com/0x000NULL/vicehook) 0.14.0 or newer** (the `mods` folder your
+loader reads `.asi` plugins from). If you don't want its ViceMenu, copy only `bin\ViceHook.dll` from its zip. The ViceHook
+that Kerosene ships is an older fork: Chaos VI runs on it but tells you to update.
 
 1. Download the latest zip from [Releases](https://github.com/Ghostdudes/Chaos-VI/releases) and open it.
 2. Copy everything in its `mods` folder into your game's `mods` folder:
@@ -146,7 +148,7 @@ call game routines directly. Those are checked against the exact game build they
   in the menu.
 - **Menyoo DX12** by joeplenty: the game's own ped scale routines, which Huge Player,
   Little Fella and the crowd size effects use. Only their addresses are used, as published in Menyoo's settings.
-- **ViceHook** by Ethan Aldrich (MIT): the plugin loader, overlay and SDK Chaos VI is built on. Its native table comes
+- **[ViceHook](https://github.com/0x000NULL/vicehook)** by Ethan Aldrich (MIT): the plugin loader, overlay and SDK Chaos VI is built on. Its native table comes
   from the GTA VI NativeDB of [ScriptHook VI](https://github.com/modpapi/scripthook-vi) (CC BY 4.0).
 - **[Lua](https://www.lua.org)** 5.4.7 by Lua.org, PUC-Rio (MIT), for Lua effect packs.
 - **[miniaudio](https://github.com/mackron/miniaudio)** by David Reid and **[stb_vorbis](https://github.com/nothings/stb)** by Sean Barrett (both public domain), for the activation sounds.

@@ -169,7 +169,7 @@ struct SpawnReq { int kind = 0; uint64_t key = 0; Vector3 pos{}; float heading =
 void KEROSENE_CALL spawnJob(void* p) {
     SpawnReq* r = static_cast<SpawnReq*>(p);
     if (r->kind == 3) {  // chaos.giveWeapon: the game's inventory give (giveWeapon), in their hands with full ammo
-        r->out = exists(r->target) && giveWeapon(r->target, r->weapon) ? r->target : Entity{};
+        r->out = exists(r->target) && armPed(r->target, r->weapon) ? r->target : Entity{};
         r->done = true;
         return;
     }
@@ -757,6 +757,102 @@ int cVehiclesWide(lua_State* s) {
     const std::vector<Vehicle> v = vehiclesWide(float(luaL_optnumber(s, 1, 100)), size_t(std::max<lua_Integer>(1, luaL_optinteger(s, 2, 60))));
     return pushList(s, std::vector<Entity>(v.begin(), v.end()));
 }
+struct PropSeen { Entity e; double at; };
+std::vector<PropSeen> g_propSeen;
+double g_propWanted = -100;
+float g_propRadius = 60.f;
+int g_propStep = 0, g_propRays = 0, g_propHits = 0;
+constexpr int kPropRaysPerFrame = 24, kPropFan = 72, kPropGrid = 256;
+void propTick() {
+    if (g_now - g_propWanted > 2.0) {
+        if (!g_propSeen.empty()) g_propSeen.clear();
+        return;
+    }
+    const Entity me = mover();
+    if (!exists(me)) return;
+    const Vector3 c = coords(me);
+    const float r = g_propRadius;
+    for (int k = 0; k < kPropRaysPerFrame; ++k) {
+        const int i = g_propStep++ % (2 * kPropFan + kPropGrid);
+        Vector3 from, to;
+        if (i < 2 * kPropFan) {  // a flat fan at knee and chest height
+            const float ang = float(i % kPropFan) * (6.2831853f / kPropFan);
+            const float z = c.z + (i < kPropFan ? -0.6f : 0.3f);
+            from = vec(c.x, c.y, z);
+            to = vec(c.x + std::cos(ang) * r, c.y + std::sin(ang) * r, z);
+        } else {  // straight down on a spiral of points out to the radius
+            const int j = i - 2 * kPropFan;
+            const float d = r * std::sqrt((float(j) + 0.5f) / kPropGrid), ang = float(j) * 2.3999632f;
+            const float x = c.x + std::cos(ang) * d, y = c.y + std::sin(ang) * d;
+            from = vec(x, y, c.z + 15.f);
+            to = vec(x, y, c.z - 10.f);
+        }
+        const int h = SHAPETEST::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE(from, to, 16, me, 7);
+        alignas(16) uint64_t hit[2] = {}, end[2] = {}, normal[2] = {}, ent[2] = {};
+        const uint32_t st = vh::invoke<uint32_t>(0xAEF704E212175383ull, h, hit, end, normal, ent, FALSE);
+        ++g_propRays;
+        if (st != 2 || !(hit[0] & 0xFF)) continue;
+        Entity e{};
+        memcpy(&e, ent, sizeof e);
+        if (!exists(e) || !ENTITY::IS_ENTITY_AN_OBJECT(e)) continue;
+        ++g_propHits;
+        bool known = false;
+        for (PropSeen& s : g_propSeen)
+            if (s.e == e) { s.at = g_now; known = true; break; }
+        if (!known) g_propSeen.push_back({e, g_now});
+    }
+    for (size_t k = 0; k < g_propSeen.size();) {
+        if (g_now - g_propSeen[k].at > 6.0 || !exists(g_propSeen[k].e)) {
+            g_propSeen[k] = g_propSeen.back();
+            g_propSeen.pop_back();
+        } else ++k;
+    }
+}
+int cObjects(lua_State* s) {
+    using WorldGetAll = int (*)(int, Entity*, int);
+    static const WorldGetAll worldAll =
+        reinterpret_cast<WorldGetAll>(GetProcAddress(GetModuleHandleW(L"ViceHook.dll"), "worldGetAll"));
+    const float radius = float(luaL_optnumber(s, 1, 60));
+    const size_t cap = size_t(std::max<lua_Integer>(1, luaL_optinteger(s, 2, 60)));
+    if (g_now - g_propWanted > 2.0) g_propRadius = radius;
+    else g_propRadius = std::max(g_propRadius, radius);
+    g_propWanted = g_now;
+    std::vector<Entity> pool;
+    int handled = 0;
+    if (worldAll) {
+        static std::vector<Entity> all(4096);
+        int n = worldAll(VH_WORLD_OBJECTS, all.data(), int(all.size()));
+        if (n > int(all.size())) {
+            all.resize(size_t(n) + 512);
+            n = worldAll(VH_WORLD_OBJECTS, all.data(), int(all.size()));
+        }
+        for (int k = 0; k < std::min(n, int(all.size())); ++k) pool.push_back(all[size_t(k)]);
+        handled = int(pool.size());
+    }
+    for (const PropSeen& ps : g_propSeen)
+        if (std::find(pool.begin(), pool.end(), ps.e) == pool.end()) pool.push_back(ps.e);
+    const Vector3 me = coords(mover());
+    std::vector<std::pair<float, Entity>> found;
+    for (const Entity& e : pool) {
+        if (!exists(e)) continue;
+        const float d = dist(coords(e), me);
+        if (d <= radius) found.emplace_back(d, e);
+    }
+    std::sort(found.begin(), found.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+    if (found.size() > cap) found.resize(cap);
+    static double nextLog = 0;
+    if (g_now >= nextLog) {
+        nextLog = g_now + 5.0;
+        char m[200];
+        snprintf(m, sizeof m, "chaos: objects: %zu within %.0f m (%d with a handle in the game's list, %zu kept from rays; %d rays, %d hit an object)",
+                 found.size(), radius, handled, g_propSeen.size(), g_propRays, g_propHits);
+        logLine(m);
+    }
+    std::vector<Entity> out;
+    out.reserve(found.size());
+    for (const auto& pe : found) out.push_back(pe.second);
+    return pushList(s, out);
+}
 int cCanScan(lua_State* s) { return lua_pushboolean(s, g_nearbyOk), 1; }  // the nearby lists work in this game build
 int cSetWeather(lua_State* s) { return weatherSet(luaL_checkstring(s, 1)), 0; }  // e.g. "am_thunder_storm", now and kept
 int cClearWeather(lua_State*) { return weatherRelease(), 0; }                   // back to the game's own
@@ -1040,7 +1136,7 @@ void open() {
                                    {"notify", cNotify}, {"log", cLog}, {"joaat", cJoaat}, {"modelKey", cModelKey}, {"now", cNow},
                                    {"push", cPush}, {"spawnVehicle", cSpawnVehicle}, {"spawnPed", cSpawnPed},
                                    {"spawnObject", cSpawnObject}, {"mover", cMover}, {"pedsWide", cPedsWide},
-                                   {"vehiclesWide", cVehiclesWide}, {"canScan", cCanScan}, {"setWeather", cSetWeather},
+                                   {"vehiclesWide", cVehiclesWide}, {"objects", cObjects}, {"canScan", cCanScan}, {"setWeather", cSetWeather},
                                    {"clearWeather", cClearWeather}, {"gravity", cGravity}, {"canScale", cCanScale},
                                    {"setScale", cSetScale}, {"clearScale", cClearScale}, {"save", cSave}, {"load", cLoad}, {"probe", cProbe}, {"giveWeapon", cGiveWeapon}, {"weapons", cWeapons},
                                    {"teleport", cTeleport}, {"teleporting", cTeleporting}, {"canTeleport", cCanTeleport},

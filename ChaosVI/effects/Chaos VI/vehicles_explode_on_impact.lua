@@ -1,18 +1,22 @@
 -- Any vehicle within 100 m (up to 40), yours too, that crashes blows up. A crash: its speed falls by more than 2.5 m/s
 -- in a tick at over 50 m/s2 (about 5 g; hard braking is about 1 g), or its body loses more than 25 health at speed.
--- Each vehicle is read every tick against its last reading.
-local last = {}
+-- Each vehicle is read every tick against its last reading. The list of vehicles is refreshed twice a second (v0.14.8:
+-- it was asked for every frame); the speeds are still read every frame.
+local last, list, nextScan = {}, {}, 0
 
 chaos.effect{
     name = "Vehicles Explode on Impact",
     category = "Vehicles",
     type = "short",
     desc = "Any vehicle near you that crashes blows up, yours too.",
-    start = function() last = {} end,
+    start = function() last, list, nextScan = {}, {}, 0 end,
     tick = function()
-        local list = chaos.nearbyVehicles(100, 40)
-        local mine = chaos.vehicle()
-        if mine then list[#list + 1] = mine end
+        if chaos.now() >= nextScan then
+            nextScan = chaos.now() + 0.5
+            list = chaos.nearbyVehicles(100, 40)
+            local mine = chaos.vehicle()
+            if mine then list[#list + 1] = mine end
+        end
         local now = chaos.now()
         local next = {}
         for _, v in ipairs(list) do
@@ -35,5 +39,5 @@ chaos.effect{
         end
         last = next
     end,
-    stop = function() last = {} end,
+    stop = function() last, list = {}, {} end,
 }
