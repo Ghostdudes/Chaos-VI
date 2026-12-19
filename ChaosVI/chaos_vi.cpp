@@ -3324,9 +3324,9 @@ void crashPlay(double secs) {  // the game runs freely for secs
 }
 void KEROSENE_CALL crashJob(void*) {
     struct Done { ~Done() { g_crashBusy = false; } } done;
-    const int mode = rnd() % 5;
+    const int mode = rnd() % 9;
     static const char* const kModes[] = {"one freeze", "freeze, play, freeze", "10 fps, then a freeze", "a stutter, then a freeze",
-                                         "slower and slower"};
+                                         "slower and slower", "one long freeze", "three strikes", "a slideshow", "a freeze, then it limps back"};
     char m[80];
     snprintf(m, sizeof m, "chaos: Fake Crash: %s", kModes[mode]);
     logLine(m);
@@ -3339,7 +3339,7 @@ void KEROSENE_CALL crashJob(void*) {
         break;
     case 2:
         crashSlow(1.5 + frand(0.f, 1.f), 100);
-        Sleep(1800 + DWORD(rnd() % 1500));
+        Sleep(4000 + DWORD(rnd() % 2000));
         break;
     case 3:
         for (int i = 6 + rnd() % 5; i > 0; --i) {
@@ -3348,11 +3348,24 @@ void KEROSENE_CALL crashJob(void*) {
         }
         Sleep(1500 + DWORD(rnd() % 1000));
         break;
-    default:
+    case 4:
         crashSlow(1.0, 100);
         crashSlow(1.0, 200);
         crashSlow(1.0, 500);
         Sleep(1500 + DWORD(rnd() % 1500));
+        break;
+    case 5: Sleep(5000 + DWORD(rnd() % 3000)); break;
+    case 6:
+        for (int i = 0; i < 2; ++i) {
+            Sleep(700 + DWORD(rnd() % 500));
+            crashPlay(0.4 + frand(0.f, 0.6f));
+        }
+        Sleep(3000 + DWORD(rnd() % 1500));
+        break;
+    case 7: crashSlow(3.0 + frand(0.f, 1.f), 330); break;
+    default:
+        Sleep(2000 + DWORD(rnd() % 1500));
+        crashSlow(1.5 + frand(0.f, 1.f), 100);
         break;
     }
 }
@@ -6316,7 +6329,7 @@ KeroItem g_pickItem = 0;  // the main page's Effect list (Trigger Selected Effec
 std::vector<std::string> g_cats, g_packNames;  // the categories and packs, in the order the effects have them, built-in first
 void buildEffectRows();
 void KEROSENE_CALL onReloadEffects(void*);
-constexpr const char* kVersion = "0.14.8";  // v0.13.6: here so the update check (workshop.inc) can read it
+constexpr const char* kVersion = "0.14.9";  // v0.13.6: here so the update check (workshop.inc) can read it
 #include "workshop.inc"  // v0.13.6: browsing and installing packs from the Chaos VI Workshop
 bool g_pickerOpen = false;
 double g_pickerClosedAt = -1;  // the game's keyboard stays blocked a moment after closing, so Esc doesn't pause it
@@ -6330,6 +6343,71 @@ const char* const kSortNames[] = {"A-Z", "Category", "Pack"};
 // The categories and packs (v0.12.6: made once, by buildEffectRows, at load and on Reload Effects).
 const std::vector<std::string>& pickerCats() { return g_cats; }
 const std::vector<std::string>& pickerPacks() { return g_packNames; }
+
+bool g_pickerBind = false;
+int g_bindWait = -1;  // the effect waiting for its key, or -1
+std::string g_bindNote;
+std::vector<int> g_fxKeys;  // each effect's hotkey, 0 for none
+std::string fxKeyName(int i) { return std::string("Chaos VI Effect Hotkeys/") + kEffects[size_t(i)].name; }
+void loadFxKeys() {  // after the effects are loaded, or loaded again
+    g_bindWait = -1;
+    g_bindNote.clear();
+    g_fxKeys.assign(size_t(kCount), 0);
+    for (int i = 0; i < kCount; ++i) {
+        const std::string k = fxKeyName(i);
+        for (const auto& kv : menu::g_ini)
+            if (kv.first == k) g_fxKeys[size_t(i)] = int(strtol(kv.second.c_str(), nullptr, 10));
+    }
+}
+void setFxKey(int i, int code) {
+    g_fxKeys[size_t(i)] = code;
+    const std::string k = fxKeyName(i);
+    auto& ini = menu::g_ini;  // writeIni keeps every value there that has no menu row
+    ini.erase(std::remove_if(ini.begin(), ini.end(), [&k](const auto& kv) { return kv.first == k; }), ini.end());
+    if (code) ini.emplace_back(k, std::to_string(code));
+    menu::g_dirty = true;
+    menu::g_dirtyAt = GetTickCount64();
+}
+void bindKey(const KeyEv& k) {
+    const int i = g_bindWait;
+    if (i < 0 || i >= int(g_fxKeys.size())) { g_bindWait = -1; return; }
+    const int code = menu::capturePress(k.key, k.ctrl, k.shift, k.repeat);
+    if (code == menu::kCapWait) return;
+    if (code > 0) {  // one key, one action
+        const std::pair<int, const char*> own[] = {{g_hkChaos, "Chaos Mode"}, {g_hkMenu, "the menu"}, {g_hkList, "the effect list"},
+                                                   {g_hkPause, "Pause Chaos"}, {g_hkRandom, "Random Effect"}};
+        const char* taken = nullptr;
+        for (const auto& o : own)
+            if (o.first == code) taken = o.second;
+        for (int j = 0; j < kCount && !taken; ++j)
+            if (j != i && g_fxKeys[size_t(j)] == code) taken = kEffects[size_t(j)].name;
+        if (taken) {
+            g_bindNote = hotkeyName(code) + " is already used for " + taken + ". Press another key, or Esc.";
+            return;
+        }
+    }
+    g_bindWait = -1;
+    g_bindNote.clear();
+    if (code != menu::kCapCancel) setFxKey(i, code);
+}
+void closePicker() {
+    g_pickerOpen = false;
+    g_pickerBind = false;
+    g_bindWait = -1;
+    g_bindNote.clear();
+    g_pickerClosedAt = g_now;
+}
+void openPicker(bool bind) {
+    menu::close();
+    g_pickerOpen = true;
+    g_pickerBind = bind;
+    g_bindWait = -1;
+    g_bindNote.clear();
+    g_pickerSearch.clear();
+    g_pickerSel = 0;
+    g_pickerCat = g_pickerPack = 0;
+}
+void KEROSENE_CALL onEffectHotkeys(void*) { openPicker(true); }
 
 bool pickerMatch(int i, const std::string* cat, const std::string* pack) {
     if (cat && *cat != kEffects[size_t(i)].category) return false;
@@ -6388,7 +6466,19 @@ void setChaos(bool on) {
     notify(on ? m : "Chaos Mode off");
 }
 
-void pickerKey(const KeyEv& k) {
+void pickerKey(const KeyEv& ev) {
+    KeyEv k = ev;
+    if (g_pickerBind) {  // opened from the menu, so the pad moves around it too
+        switch (k.key) {
+        case menu::kPadUp: k.key = VK_UP; break;
+        case menu::kPadDown: k.key = VK_DOWN; break;
+        case menu::kPadLeft: k.key = VK_LEFT; break;
+        case menu::kPadRight: k.key = VK_RIGHT; break;
+        case menu::kPadA: k.key = VK_RETURN; break;
+        case menu::kPadB: k.key = VK_ESCAPE; break;
+        default: break;
+        }
+    }
     const std::vector<int> list = pickerList();  // a copy: the keys below may change the filter
     const int n = int(list.size());
     const bool onList = g_pickerSel >= 0;
@@ -6397,7 +6487,12 @@ void pickerKey(const KeyEv& k) {
         g_pickerSel = g_pickerSel >= 0 ? 0 : g_pickerSel;
     };
     switch (k.key) {
-    case VK_ESCAPE: g_pickerOpen = false; g_pickerClosedAt = g_now; return;
+    case VK_ESCAPE: {
+        const bool back = g_pickerBind;
+        closePicker();
+        if (back) menu::open();  // Effect Hotkeys: back to Settings, where it was opened
+        return;
+    }
     case VK_UP:
         if (g_pickerSel > 0) --g_pickerSel;
         else if (g_pickerSel == 0) g_pickerSel = kRowPack;
@@ -6421,7 +6516,15 @@ void pickerKey(const KeyEv& k) {
     case VK_HOME: g_pickerSel = kRowSearch; return;
     case VK_END: g_pickerSel = std::max(0, n - 1); return;
     case VK_RETURN:
-        if (!k.repeat && g_pickerSel >= 0 && g_pickerSel < n) startEffect(list[size_t(g_pickerSel)]);
+        if (!k.repeat && g_pickerSel >= 0 && g_pickerSel < n) {
+            const int i = list[size_t(g_pickerSel)];
+            if (g_pickerBind) {
+                g_bindWait = i;
+                g_bindNote.clear();
+            } else {
+                startEffect(i);
+            }
+        }
         else if (!onList && n) g_pickerSel = 0;  // Enter on a filter row: down to the effects
         return;
     case VK_BACK:
@@ -6441,6 +6544,18 @@ void pickerKey(const KeyEv& k) {
     }
 }
 
+bool pickerUses(const KeyEv& k) {  // a press the open list moves or searches with
+    if (k.ctrl) return false;
+    switch (k.key) {
+    case VK_UP: case VK_DOWN: case VK_LEFT: case VK_RIGHT: case VK_PRIOR: case VK_NEXT: case VK_HOME: case VK_END:
+    case VK_RETURN: case VK_BACK: case VK_ESCAPE: case VK_SPACE: case VK_OEM_MINUS: return true;
+    default: return (k.key >= 'A' && k.key <= 'Z') || (k.key >= '0' && k.key <= '9');
+    }
+}
+bool isHotkey(int code) {
+    return code == g_hkChaos || code == g_hkMenu || code == g_hkList || code == g_hkPause || code == g_hkRandom ||
+           std::find(g_fxKeys.begin(), g_fxKeys.end(), code) != g_fxKeys.end();
+}
 void hotkeyTick() {
     std::vector<KeyEv> keys;
     {
@@ -6452,9 +6567,24 @@ void hotkeyTick() {
             menu::key(k.key, k.ctrl, k.shift, k.repeat);
             continue;
         }
-        auto is = [&k](int code) {
+        if (g_pickerOpen && g_bindWait >= 0) {  // Effect Hotkeys waits for a key: the same
+            bindKey(k);
+            continue;
+        }
+        // v0.14.9 (plain keys as hotkeys): what the open menu or list types or moves with stays theirs
+        if (menu::uses(k.key, k.ctrl, k.shift)) {
+            menu::key(k.key, k.ctrl, k.shift, k.repeat);
+            continue;
+        }
+        if (g_pickerOpen && pickerUses(k)) {
+            pickerKey(k);
+            continue;
+        }
+        // Shift held to run doesn't stop a key set without it, unless Shift with that key is a hotkey of its own.
+        const bool shift = k.shift && (k.ctrl || isHotkey(int(k.key) | menu::kKeyShift));
+        auto is = [&k, shift](int code) {
             return code && !k.repeat && k.key == DWORD(code & 0xFFFF) && k.ctrl == ((code & menu::kKeyCtrl) != 0) &&
-                   k.shift == ((code & menu::kKeyShift) != 0);
+                   shift == ((code & menu::kKeyShift) != 0);
         };
         if (is(g_hkChaos)) {  // Chaos Mode on / off (v0.10.12; until then the menu)
             setChaos(!g_on);
@@ -6475,27 +6605,29 @@ void hotkeyTick() {
         if (is(g_hkMenu)) {  // the menu (v0.10.12)
             if (menu::g_open) menu::close();
             else {
-                if (g_pickerOpen) { g_pickerOpen = false; g_pickerClosedAt = g_now; }
+                if (g_pickerOpen) closePicker();
                 menu::open();
             }
             continue;
         }
         if (is(g_hkList)) {  // the effect list
-            menu::close();
-            g_pickerOpen = !g_pickerOpen;
-            if (!g_pickerOpen) g_pickerClosedAt = g_now;
-            g_pickerSearch.clear();
-            g_pickerSel = 0;
-            g_pickerCat = g_pickerPack = 0;
+            if (g_pickerOpen) closePicker();
+            else openPicker(false);
             continue;
         }
         if (menu::g_open) menu::key(k.key, k.ctrl, k.shift, k.repeat);
         else if (g_pickerOpen) pickerKey(k);
+        else
+            for (int i = 0; i < kCount && i < int(g_fxKeys.size()); ++i)  // v0.14.9: Effect Hotkeys
+                if (is(g_fxKeys[size_t(i)])) {
+                    startEffect(i);
+                    break;
+                }
     }
     // While either is open (and a moment after), the game gets no keyboard; with the menu, no pad d-pad, A or B either.
     uint32_t block = 0;
     if (g_pickerOpen || g_now - g_pickerClosedAt < 0.3 || menu::blocking() || peeLocked()) block |= VH_BLOCK_KEYBOARD;
-    if (menu::blocking() || peeLocked()) block |= VH_BLOCK_PAD_NAV;  // v0.13.0: the pad's d-pad, A and B too while you pee
+    if (menu::blocking() || peeLocked() || (g_pickerOpen && g_pickerBind)) block |= VH_BLOCK_PAD_NAV;  // v0.13.0: the pad's d-pad, A and B too while you pee
     if (block) blockGameInput(block);
 }
 
@@ -6508,7 +6640,7 @@ void drawPicker() {
     float y = 0.14f;
     const float h = 0.10f + rowH * 3 + rowH * kPickerRows + 0.045f;
     drawRect(x0 - 0.008f, y - 0.010f, w + 0.016f, h, 0x000000C8);
-    drawText("Chaos VI Effects", x0, y, 0.030f, 0xFF4FA3FF, 0);
+    drawText(g_pickerBind ? "Effect Hotkeys" : "Chaos VI Effects", x0, y, 0.030f, 0xFF4FA3FF, 0);
     char line[160];
     snprintf(line, sizeof line, "%d of %d", n, kCount);
     drawText(line, x0 + w, y + 0.008f, 0.017f, 0xFFFFFF99, 2);
@@ -6537,10 +6669,27 @@ void drawPicker() {
         const bool running = isActive(i);
         if (sel) drawRect(x0 - 0.004f, y - 0.003f, w + 0.008f, rowH, 0xFF4FA366);
         drawText(kEffects[i].name, x0, y, 0.019f, 0xFFFFFFFF, 0);
-        drawText(running ? "running" : kEffects[i].category, x0 + w, y, 0.016f, running ? 0x3DA5FFFF : 0xFFFFFF88, 2);
+        if (g_pickerBind) {
+            const int code = i < int(g_fxKeys.size()) ? g_fxKeys[size_t(i)] : 0;
+            const bool wait = i == g_bindWait;
+            drawText(wait ? "press a key..." : hotkeyName(code).c_str(), x0 + w, y, 0.016f, wait || code ? 0x3DA5FFFF : 0xFFFFFF88, 2);
+        } else {
+            drawText(running ? "running" : kEffects[i].category, x0 + w, y, 0.016f, running ? 0x3DA5FFFF : 0xFFFFFF88, 2);
+        }
         y += rowH;
     }
     if (n == 0) drawText("Nothing matches", x0, y, 0.019f, 0xFFFFFF88, 0);
+    if (g_pickerBind) {  // two lines: what the keys do, or why a press wasn't taken
+        const std::string t = g_bindWait < 0 ? "Up/Down pick, Left/Right filter, type to search. Enter sets an effect's key, Esc goes back"
+                              : !g_bindNote.empty() ? g_bindNote
+                                                    : "Press the key, with Ctrl or Shift if you like. Backspace clears it, Esc keeps the one it has";
+        float fy = 0.14f + h - 0.042f;
+        for (const std::string& l : menu::wrap(t, 66)) {
+            drawText(l.c_str(), x0, fy, 0.015f, 0xFFFFFFAA, 0);
+            fy += 0.017f;
+        }
+        return;
+    }
     char foot[128];
     snprintf(foot, sizeof foot, "Up/Down pick, Left/Right filter, Enter runs, type to search, Esc or %s closes", hotkeyName(g_hkList).c_str());
     drawText(foot, x0, 0.14f + h - 0.040f, 0.015f,
@@ -6554,7 +6703,8 @@ void KEROSENE_CALL onVersionInfo(void*, char* out, uint32_t n) { snprintf(out, n
 // Everything set up once, on the UI fiber's first frame (the game is running by then).
 void setup() {
     char msg[200];
-    g_pickerOpen = false;
+    g_pickerOpen = g_pickerBind = false;
+    g_bindWait = -1;
     {
         std::lock_guard<std::mutex> lock(g_keyMu);
         g_keys.clear();
@@ -6601,6 +6751,9 @@ void setup() {
     g_masterItem = menu::add_toggle(page, "Chaos Mode", "A random effect every few seconds. Ctrl+L switches it on and off; Ctrl+. opens this menu; Ctrl+, opens the effect list to run one at will (by default).", 0, onMaster, nullptr);
     menu::add_info(page, "Next Effect In", "Time until the next random effect.", onNext, nullptr);
     menu::add_info(page, "Running Effects", "Timed effects running now.", onRunning, nullptr);
+    menu::add_action(page, "Reload Effects", "Loads every effect pack again (mods\\ChaosVI\\effects), so new or changed packs "
+        "work without restarting the game. Running effects are stopped first and a vote is called off. Your weights are kept.",
+        onReloadEffects, nullptr);
     {
         const KeroMenu set = menu::menu_create("Chaos VI Settings");
         menu::add_link(page, "Chaos VI Settings", "Hotkeys, starting on game load, how votes count, developer options.", set);
@@ -6640,8 +6793,8 @@ void setup() {
                 menu::g_dirtyAt = GetTickCount64();
             }
         }
-        const char* const how = " Pick it, then press the new key (Ctrl and Shift may go with it; Alt can't, the game keeps it). "
-                                "Esc keeps the old one.";
+        const char* const how = " Pick it, then press the new key, alone or with Ctrl or Shift (Alt can't, the game keeps it). "
+                                "The game gets the key too, so choose one it doesn't use. Esc keeps the old one.";
         menu::add_header(set, "Hotkeys");
         menu::item_set_saved(menu::add_key(set, "Chaos Mode Key", (std::string("Starts and stops Chaos Mode. "
             "If two actions share a key, Chaos Mode wins, then the menu.") + how).c_str(), g_hkChaos, onHkChaos, nullptr), 1);
@@ -6655,6 +6808,8 @@ void setup() {
             onHkPause, nullptr), 1);
         menu::item_set_saved(menu::add_key(set, "Random Effect Key", (std::string("Starts a random effect right now, from the ones "
             "you've given a weight, with Chaos Mode on or off.") + how + clear).c_str(), g_hkRandom, onHkRandom, nullptr), 1);
+        menu::add_link_action(set, "Effect Hotkeys", "Give any effect a key of its own: opens the effect list, where Enter sets an effect's key "
+            "instead of running it. The keys work with Chaos Mode on or off.", onEffectHotkeys, nullptr);
         menu::g_closeKey = hotkeyName(g_hkMenu);  // v0.11.9: the keys line said Ctrl+, after the swap, the list's key
         menu::add_header(set, "Start");
         menu::item_set_saved(menu::add_toggle(set, "Start Chaos Mode on Game Load", "Chaos Mode starts by itself 5 s after you're in the "
@@ -6692,11 +6847,7 @@ void setup() {
             "adds up. On: their last one counts, so they can change their mind. Off: only their first counts.", 1, onVoteChange, nullptr), 1);
         const KeroMenu dev = menu::menu_create("Chaos VI Developer Options");
         menu::add_header(set, "More");
-        menu::add_link(set, "Developer Options", "Reloading effect packs, the splash screen, checking for updates and the version.", dev);
-        menu::add_header(dev, "Effect Packs");
-        menu::add_action(dev, "Reload Effects", "Loads every effect pack again (mods\\ChaosVI\\effects), so new or changed packs "
-            "work without restarting the game. Running effects are stopped first and a vote is called off. Your weights are kept.",
-            onReloadEffects, nullptr);
+        menu::add_link(set, "Developer Options", "The splash screen, checking for updates and the version.", dev);
         menu::add_header(dev, "Menu");
         menu::item_set_saved(menu::add_toggle(dev, "Show Splash Screen", "The \"Chaos VI by Ghostdudes\" splash when Chaos Mode comes on.", 1,
             onSplash, nullptr), 1);
@@ -6791,6 +6942,7 @@ void setup() {
 
 void buildEffectRows() {
     const KeroMenu effects = g_effectsPage, byPack = g_byPackPage;
+    loadFxKeys();
     g_weightRow.assign(size_t(kCount), 0);
     g_soundRow.assign(size_t(kCount), 0);
     g_fxSound.assign(size_t(kCount), 1);

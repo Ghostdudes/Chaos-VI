@@ -689,6 +689,12 @@ int cPush(lua_State* s) {
     push(toEntity(s, 1), float(luaL_optnumber(s, 2, 0)), float(luaL_optnumber(s, 3, 0)), float(luaL_optnumber(s, 4, 0)));
     return 0;
 }
+// v0.14.9: chaos.remove(e): deletes a ped, vehicle or object (one a pack spawned, say) at once, as Clean Up Chaos does;
+// never you or the vehicle you're in. For an effect that takes away what it made when it ends.
+int cRemove(lua_State* s) {
+    dropEntity(toEntity(s, 1), true);
+    return 0;
+}
 // ---- v0.14.0: helpers for the built-in effects (and any pack) ----
 // ---- v0.14.2: teleports, the ground, and the effect list ----
 // chaos.teleport(pos, {heading=, name=, mode=}) -> started: you (and the vehicle you're in) to pos, landed safely on
@@ -1134,7 +1140,7 @@ void open() {
     static const luaL_Reg api[] = {{"effect", cEffect}, {"wait", cWait}, {"run", cRun}, {"player", cPlayer}, {"vehicle", cVehicle},
                                    {"coords", cCoords}, {"vec", cVec}, {"nearbyPeds", cNearbyPeds}, {"nearbyVehicles", cNearbyVehicles},
                                    {"notify", cNotify}, {"log", cLog}, {"joaat", cJoaat}, {"modelKey", cModelKey}, {"now", cNow},
-                                   {"push", cPush}, {"spawnVehicle", cSpawnVehicle}, {"spawnPed", cSpawnPed},
+                                   {"push", cPush}, {"remove", cRemove}, {"spawnVehicle", cSpawnVehicle}, {"spawnPed", cSpawnPed},
                                    {"spawnObject", cSpawnObject}, {"mover", cMover}, {"pedsWide", cPedsWide},
                                    {"vehiclesWide", cVehiclesWide}, {"objects", cObjects}, {"canScan", cCanScan}, {"setWeather", cSetWeather},
                                    {"clearWeather", cClearWeather}, {"gravity", cGravity}, {"canScale", cCanScale},

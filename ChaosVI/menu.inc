@@ -49,7 +49,6 @@ bool g_open = false;
 bool g_splashOn = true;  // v0.13.6: the "Chaos VI by Ghostdudes" splash when Chaos Mode comes on (Developer Options)
 std::string g_closeKey = "Ctrl+.";  // shown in the keys line at the bottom
 KeroItem g_capture = 0;  // the Key row waiting for a key press, or 0
-std::string g_captureNote;  // why the last press wasn't taken
 // A hotkey as a number: the virtual key, plus 0x10000 for Ctrl and 0x20000 for Shift.
 constexpr int kKeyCtrl = 0x10000, kKeyShift = 0x20000;
 std::string keyLabel(int code) {
@@ -282,6 +281,13 @@ KeroItem add_link_hint(KeroMenu m, const char* label, const char* desc, KeroMenu
     item(h)->hint = hint ? hint : "";
     return h;
 }
+// v0.14.9: looks like a link, runs code
+KeroItem add_link_action(KeroMenu m, const char* label, const char* desc, ActionFn fn, void* user) {
+    const KeroItem h = add_link(m, label, desc, 0);
+    item(h)->onAction = fn;
+    item(h)->user = user;
+    return h;
+}
 KeroItem add_action(KeroMenu m, const char* label, const char* desc, ActionFn fn, void* user) {
     const KeroItem h = addItem(m, Kind::Action, label, desc);
     item(h)->onAction = fn;
@@ -397,13 +403,14 @@ void activate(Item& it, KeroItem h) {
         g_editBuf = it.text;
         break;
     case Kind::Link:
-        if (it.link > 0 && it.link <= int(g_pages.size())) {
+        if (it.onAction) it.onAction(it.user);  // v0.14.9: a link to something that isn't a menu page (Effect Hotkeys)
+        else if (it.link > 0 && it.link <= int(g_pages.size())) {
             g_stack.push_back(it.link);
             settle();
         }
         break;
     case Kind::Action: if (it.onAction) it.onAction(it.user); break;
-    case Kind::Key: g_capture = h; g_captureNote.clear(); break;
+    case Kind::Key: g_capture = h; break;
     default: break;
     }
 }
@@ -431,36 +438,37 @@ std::string clipboardText() {
     return out;
 }
 
+constexpr int kCapWait = -1, kCapCancel = -2;
+int capturePress(DWORD vk, bool ctrl, bool shift, bool repeat) {
+    if (repeat || vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL || vk == VK_SHIFT || vk == VK_LSHIFT ||
+        vk == VK_RSHIFT || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN)
+        return kCapWait;  // still being held together
+    if (vk == VK_ESCAPE || vk == kPadB) return kCapCancel;
+    if (vk == VK_BACK && !ctrl && !shift) return 0;  // v0.14.7: Backspace clears it (no key)
+    if (vk == 0 || (vk >= 0xC3 && vk <= 0xDA)) return kCapWait;  // pad buttons (VK_GAMEPAD_*) aren't hotkeys
+    return int(vk) | (ctrl ? kKeyCtrl : 0) | (shift ? kKeyShift : 0);
+}
+
+// v0.14.9: a press the open menu uses itself (moving around, or typing into a text row), so no hotkey takes it
+bool uses(DWORD vk, bool ctrl, bool shift) {
+    if (!g_open || ctrl) return false;
+    switch (vk) {
+    case VK_UP: case VK_DOWN: case VK_LEFT: case VK_RIGHT: case VK_PRIOR: case VK_NEXT: case VK_RETURN: case VK_BACK: case VK_ESCAPE: return true;
+    default: return g_edit && keyChar(vk, shift) != 0;
+    }
+}
+
 // A key press while the menu is open (Ctrl+L, Ctrl+, and Ctrl+. are handled before this).
 void key(DWORD vk, bool ctrl, bool shift, bool repeat) {
     if (g_stack.empty()) return;
     if (g_capture) {  // a Key row waits: this press is the new hotkey
         Item* it = item(g_capture);
         if (!it) { g_capture = 0; return; }
-        if (repeat || vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL || vk == VK_SHIFT || vk == VK_LSHIFT ||
-            vk == VK_RSHIFT || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN)
-            return;  // still being held together
-        if (vk == VK_ESCAPE || vk == kPadB) { g_capture = 0; return; }
-        if (vk == VK_BACK && !ctrl && !shift) {  // v0.14.7: Backspace clears it (no key)
-            it->i = 0;
-            g_capture = 0;
-            g_captureNote.clear();
-            changed(*it);
-            fire(*it);
-            return;
-        }
-        if (vk == 0 || (vk >= 0xC3 && vk <= 0xDA)) return;  // pad buttons (VK_GAMEPAD_*) aren't hotkeys
-        // Without Ctrl only keys that type nothing and move nothing in the menus: F1-F24, Insert, Delete, Home, End,
-        // Page Up / Down, Pause, Scroll Lock.
-        const bool plainOk = (vk >= VK_F1 && vk <= VK_F24) || vk == VK_INSERT || vk == VK_DELETE || vk == VK_HOME || vk == VK_END ||
-                             vk == VK_PRIOR || vk == VK_NEXT || vk == VK_PAUSE || vk == VK_SCROLL;
-        if (!ctrl && !plainOk) {
-            g_captureNote = keyLabel(int(vk) | (shift ? kKeyShift : 0)) + " alone would get in the way of typing and the menus: hold Ctrl with it, or use an F key.";
-            return;
-        }
-        it->i = int(vk) | (ctrl ? kKeyCtrl : 0) | (shift ? kKeyShift : 0);
+        const int code = capturePress(vk, ctrl, shift, repeat);
+        if (code == kCapWait) return;
         g_capture = 0;
-        g_captureNote.clear();
+        if (code == kCapCancel) return;
+        it->i = code;
         changed(*it);
         fire(*it);
         return;
@@ -609,7 +617,7 @@ void draw() {
     const Item* it = n ? item(p.items[size_t(p.sel)]) : nullptr;
     std::string desc = it ? it->desc : "";
     if (g_edit) desc = "Type, then Enter to keep it or Esc to leave it as it was. Ctrl+V pastes.";
-    if (g_capture) desc = g_captureNote.empty() ? "Press the new key, with Ctrl (and Shift) if you like. Esc keeps the one it has." : g_captureNote;
+    if (g_capture) desc = "Press the new key, with Ctrl or Shift if you like. Backspace clears it, Esc keeps the one it has.";
     const std::vector<std::string> lines = wrap(desc, 60);
     const float lh = 0.022f;
     const float boxH = 0.030f + lh * float(lines.size()) + 0.026f;

@@ -55,6 +55,9 @@ Change any of them in the menu under **Chaos VI Settings > Hotkeys**: pick a row
 clears it). Two more start with no key, for you to set there: **Pause Chaos** (running effects switch off and the timers
 hold still; resuming switches them back on for the time they had left) and **Random Effect** (a random effect right now).
 
+**Effect Hotkeys**, in the same place, gives any effect a key of its own: it opens the effect list, where Enter on an
+effect and then a key sets it (Backspace instead of a key clears it).
+
 ## Voting
 
 **Twitch:** in the menu > Voting, switch on Twitch Voting and type your channel name. Chat votes with `1`-`4`
@@ -118,7 +121,7 @@ chaos.effect{
 }
 ```
 
-**Chaos VI Settings > Developer Options > Reload Effects** loads every pack again without restarting the game.
+**Reload Effects** on the Chaos VI menu loads every pack again without restarting the game.
 
 To share a Lua pack, submit it to the [Chaos VI Workshop](https://github.com/Ghostdudes/Chaos-VI-Workshop) with a pull
 request. Once it's in, everyone can install it from **Workshop** in the Chaos VI menu.

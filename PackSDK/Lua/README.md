@@ -152,6 +152,7 @@ A command the game doesn't like may fault inside the game: that's caught, and be
 | `chaos.nearbyPeds(radius, max)` | a list of people near you, not you (defaults 50 m, 30) |
 | `chaos.nearbyVehicles(radius, max)` | a list of vehicles near you, not yours (defaults 50 m, 30) |
 | `chaos.push(e, x, y, z)` | shoves an entity; scaled by its weight, so the same numbers move a person and a truck alike |
+| `chaos.remove(e)` | deletes a ped, vehicle or object at once (one you spawned, say); never you or the vehicle you're in (Chaos VI 0.14.9 and later) |
 | `chaos.spawnVehicle(model, pos, heading)` | makes a vehicle and returns it, or nil; waits for the game |
 | `chaos.spawnPed(model, pos, heading)` | the same for a person |
 | `chaos.spawnObject(model, pos)` | the same for an object |

@@ -33,7 +33,7 @@ rem miniaudio 0.11.26 + stb_vorbis 1.25 (..\audio-lib, public domain / MIT-0) fo
 if not exist "%~dp0..\audio-lib\miniaudio.h" (echo Can't find ..\audio-lib & goto fail)
 if not exist build\audio mkdir build\audio
 if not exist build\audio\audio_impl.obj (
-cl /nologo /c /O2 /MT /W0 /utf-8 /D_CRT_SECURE_NO_WARNINGS audio_impl.c /Fo:build\audio\ || goto fail
+cl /nologo /c /O2 /MT /W0 /utf-8 /DNDEBUG /D_CRT_SECURE_NO_WARNINGS audio_impl.c /Fo:build\audio\ || goto fail
 )
 cl /nologo /std:c++17 /O2 /EHsc /MT /LD /utf-8 /W3 /D_CRT_SECURE_NO_WARNINGS /I"%VICEHOOK_SDK%\inc" chaos_vi.cpp /Fo:build\ /Fe:build\ChaosVI.asi /link /NOLOGO /LIBPATH:build ViceHook.lib lua\lua.lib build\audio\audio_impl.obj user32.lib ws2_32.lib winmm.lib
 if errorlevel 1 goto fail
