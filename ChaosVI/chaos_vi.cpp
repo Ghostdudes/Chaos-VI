@@ -43,6 +43,7 @@ struct ChaosEffect {
 };
 extern "C" int cvi_audio_play(const wchar_t* path, float volume);  // audio_impl.c (v0.14.5)
 extern "C" void cvi_audio_stop_all(void);
+extern "C" void cvi_audio_shutdown(void);  // v0.14.10: before the plugin is unloaded (onUnload, below)
 #include "../lua/src/lua.h"  // v0.12.0: Lua effect packs (Lua compiled as C++, so no extern "C")
 #include "../lua/src/lualib.h"
 #include "../lua/src/lauxlib.h"
@@ -386,6 +387,9 @@ struct Knockout {
     int hp;          // your health before it
     double getUp;    // 0 while still flying
     double from;
+    double sent;     // v0.14.9: when the get-up was sent (0: not yet); you're up once you're no longer a ragdoll
+    bool hard;       // the instant get-up was sent too
+    double still;    // since when you've been nearly still (0: moving)
 };
 Knockout g_ko{};
 constexpr double kKoAfterLanding = 0.4;
@@ -403,6 +407,9 @@ void knockOut() {
     g_ko.on = true;
     g_ko.getUp = 0;
     g_ko.from = g_now;
+    g_ko.sent = 0;
+    g_ko.hard = false;
+    g_ko.still = 0;
     PED::SET_PED_CAN_RAGDOLL(me, TRUE);
     TASK::TASK_KNOCKED_OUT(me, 0, FALSE);
 }
@@ -411,11 +418,39 @@ void koTick() {
     const bool alive = exists(me) && !PED::IS_PED_DEAD_OR_DYING(me, TRUE);
     if (alive && ENTITY::GET_ENTITY_HEALTH(me) < g_ko.hp && ENTITY::GET_ENTITY_HEALTH(me) <= 10)
         ENTITY::SET_ENTITY_HEALTH(me, g_ko.hp, Entity{}, FALSE, FALSE);  // the knockout's drop to 10, given back
-    if (g_ko.getUp == 0 && !g_fly.on && !g_selfAirborne) g_ko.getUp = g_now + kKoAfterLanding;
+    // landed: thrown or not (Ragdoll), lying nearly still for 0.3 s
+    if (alive && ENTITY::GET_ENTITY_SPEED(me) < 1.0f) {
+        if (g_ko.still == 0) g_ko.still = g_now;
+    } else g_ko.still = 0;
+    const bool rested = g_ko.still > 0 && g_now - g_ko.still >= 0.3 && g_now - g_ko.from > 0.5;
+    if (g_ko.getUp == 0 && !g_fly.on && !g_selfAirborne && (rested || g_now - g_ko.from > 15.0)) {
+        g_ko.getUp = g_now + kKoAfterLanding;
+        char m[96];
+        snprintf(m, sizeof m, "chaos: ko: landed %.1f s after the knockout", g_now - g_ko.from);
+        logLine(m);
+    }
     if (g_ko.getUp > 0 && g_now < g_ko.getUp && alive && wantsUp()) g_ko.getUp = g_now;
     if (alive && g_now - g_ko.from < 25.0 && (g_ko.getUp == 0 || g_now < g_ko.getUp)) return;
-    if (alive && !inVehicle()) TASK::CLEAR_PED_TASKS(me, FALSE, FALSE);  // stand up (not in a Boomazoom you landed on)
-    g_ko.on = false;
+    // v0.14.9 (trace, 2026-12-20: the get-up sent mid-air did nothing, and you then lay there until the game's own
+    // knockout ended, ~15 s; on the ground CLEAR_PED_TASKS didn't end it either, CLEAR_PED_TASKS_IMMEDIATELY did):
+    // the instant one, at once (you're simply standing), then checked until you're no
+    // longer a ragdoll; sent again each second, 4 s at most.
+    const bool rag = alive && PED::IS_PED_RAGDOLL(me);
+    auto done = [&](const char* how) {
+        char m[160];
+        snprintf(m, sizeof m, "chaos: ko: up %.1f s after the knockout (%s)", g_now - g_ko.from, how);
+        logLine(m);
+        g_ko.on = false;
+    };
+    if (!alive || inVehicle()) return done(!alive ? "not alive" : "in a vehicle");
+    if (g_ko.sent == 0 || (rag && g_now - g_ko.sent > 1.0 && g_now - g_ko.from < 60.0 && !g_ko.hard)) {
+        TASK::CLEAR_PED_TASKS_IMMEDIATELY(me, FALSE, FALSE);
+        if (g_ko.sent > 0) g_ko.hard = true;  // sent twice: once more is all
+        else g_ko.sent = g_now;
+        return;
+    }
+    if (!rag) return done(g_now - g_ko.from >= 25.0 ? "25 s cap" : "landed");
+    if (g_now - g_ko.sent > 4.0) done("gave up: still a ragdoll");
 }
 void flyEnd() {
     g_fly.on = false;
@@ -513,9 +548,15 @@ void throwTick() {
     if (g_selfAirborne) {
         const Ped me = self();
         const bool thrownNow = std::any_of(g_thrown.begin(), g_thrown.end(), [](const Thrown& t) { return t.me; });
+        // v0.14.9 (trace): landed once you've been nearly still for 0.3 s. Slower than 2.5 m/s alone was also true at
+        // the top of the throw, and IS_ENTITY_IN_AIR stays true for a ragdoll lying on the ground.
+        static double stillSince = 0;
+        if (ENTITY::GET_ENTITY_SPEED(me) < 1.0f) {
+            if (stillSince < g_selfThrownAt) stillSince = g_now;
+        } else stillSince = 0;
         if (!exists(me) || g_fly.on ||
             (!thrownNow && g_now - g_selfThrownAt > 0.6 &&
-             (!ENTITY::IS_ENTITY_IN_AIR(me) || ENTITY::GET_ENTITY_SPEED(me) < 2.5f || g_now - g_selfThrownAt > 12.0)))
+             ((stillSince >= g_selfThrownAt && g_now - stillSince >= 0.3) || g_now - g_selfThrownAt > 12.0)))
             g_selfAirborne = false;
     }
     for (size_t i = 0; i < g_downedPeds.size();) {
@@ -2011,6 +2052,24 @@ using VhOutfitSave = decltype(&::outfitSave);
 using VhOutfitApply = decltype(&::outfitApply);
 using VhOutfitRelease = decltype(&::outfitRelease);
 template <class F> F vhFn(const char* name) { return reinterpret_cast<F>(GetProcAddress(GetModuleHandleW(L"ViceHook.dll"), name)); }
+// v0.14.10: run by ViceHook on the script thread just before a reload unloads us: the sound device's thread lives in
+// our code, so it's ended here (in DllMain it couldn't be: waiting for a thread there can hang the game).
+bool g_unloadHooked = false;
+void onUnload() {
+    cvi_audio_shutdown();
+    logLine("chaos: unloading: sound device closed");
+}
+// Before the first sound: with no unload handler (an older ViceHook), Chaos VI stays in memory for the rest of the
+// game instead, so the sound thread never runs on into unloaded code.
+bool soundSafe() {
+    static bool pinned = false;
+    if (!g_unloadHooked && !pinned) {
+        HMODULE m = nullptr;
+        pinned = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                    reinterpret_cast<LPCWSTR>(&soundSafe), &m) != FALSE;
+    }
+    return true;
+}
 // 1 Jason, 0 Lucia, -1 neither (another model you became).
 int leadOf(Ped p) {
     const uint64_t m = exists(p) ? vh::invoke<uint64_t>(kGetEntityModel, p) : 0;
@@ -5037,6 +5096,7 @@ void playActivation(int i) {
         if (p.idx == i && !p.sound.empty() && (size_t(i) >= g_fxSound.size() || g_fxSound[size_t(i)])) path = p.sound;
     if (path.empty()) path = defaultSound();
     if (path.empty()) return;
+    soundSafe();
     const int r = cvi_audio_play(path.c_str(), float(g_soundVol) / 100.f);
     static int logged = 0;
     if (r != 0 && logged < 5) {
@@ -5048,7 +5108,7 @@ void playActivation(int i) {
     }
 }
 void previewSound(const std::wstring& path) {
-    if (menu::g_open && !path.empty() && g_soundVol > 0) cvi_audio_play(path.c_str(), float(g_soundVol) / 100.f);
+    if (menu::g_open && !path.empty() && g_soundVol > 0 && soundSafe()) cvi_audio_play(path.c_str(), float(g_soundVol) / 100.f);
 }
 void KEROSENE_CALL onActSound(void*, int32_t v) {
     g_actSound = v != 0;
@@ -6329,7 +6389,7 @@ KeroItem g_pickItem = 0;  // the main page's Effect list (Trigger Selected Effec
 std::vector<std::string> g_cats, g_packNames;  // the categories and packs, in the order the effects have them, built-in first
 void buildEffectRows();
 void KEROSENE_CALL onReloadEffects(void*);
-constexpr const char* kVersion = "0.14.9";  // v0.13.6: here so the update check (workshop.inc) can read it
+constexpr const char* kVersion = "0.14.10";  // v0.13.6: here so the update check (workshop.inc) can read it
 #include "workshop.inc"  // v0.13.6: browsing and installing packs from the Chaos VI Workshop
 bool g_pickerOpen = false;
 double g_pickerClosedAt = -1;  // the game's keyboard stays blocked a moment after closing, so Esc doesn't pause it
@@ -7121,6 +7181,12 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
     case DLL_PROCESS_ATTACH:
         g_module = module;
         DisableThreadLibraryCalls(module);
+        // v0.14.10: the sound device's thread is ended before an unload (crash dumps 2026-12-19/20: after Insert the game
+        // ran on in the unloaded ChaosVI.asi, on a Windows audio thread). Looked up, so older ViceHooks still load us.
+        if (auto reg = vhFn<void (*)(HMODULE, void (*)())>("unloadHandlerRegister")) {
+            reg(module, onUnload);
+            g_unloadHooked = true;
+        }
         scriptRegister(module, uiMain);
         scriptRegister(module, workerMain);
         keyboardHandlerRegister(onKey);

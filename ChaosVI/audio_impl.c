@@ -42,6 +42,19 @@ int cvi_audio_play(const wchar_t* path, float volume) {
     return 0;
 }
 
+/* v0.14.10: the sound device closed and its thread ended (it runs inside Chaos VI's code), before the plugin is
+   unloaded: left running, it crashed the game on a plugin reload (Insert). Opened again on the next play. */
+void cvi_audio_shutdown(void) {
+    int i;
+    for (i = 0; i < CVI_SLOTS; ++i)
+        if (g_used[i]) {
+            ma_sound_uninit(&g_sound[i]);
+            g_used[i] = 0;
+        }
+    if (g_state == 1) ma_engine_uninit(&g_engine);
+    g_state = 0;
+}
+
 /* Every sound stops. */
 void cvi_audio_stop_all(void) {
     int i;
